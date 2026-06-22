@@ -8,7 +8,11 @@
 
   outputs =
     { self, nixpkgs, flake-utils }:
-    flake-utils.lib.eachDefaultSystem (
+    # Scope to the system we actually build on: the single fixed-output `cpmSourceCache` hash is
+    # only VERIFIED on aarch64-linux. The captured set is plausibly OS-agnostic (it's source, and the
+    # configure runs the OS-agnostic emscripten preset), but a single-hash FOD is exactly where a
+    # cross-platform assumption bites — so don't claim Darwin/x86 support we haven't reproduced.
+    flake-utils.lib.eachSystem [ "aarch64-linux" ] (
       system:
       let
         pkgs = import nixpkgs { inherit system; };
@@ -121,9 +125,12 @@
             mkdir -p "$out/cpm-cache" "$out/fc" "$out/em-ports"
 
             # (0) the SDL2 PORT SOURCE only (unpacked SDL + .emscripten_url marker). We deliberately do
-            #     NOT capture the warmed sysroot/*.a — those archives embed the LLVM nix-store path in
-            #     debug info, which an FOD may not reference. The port source is plain text/code (no
-            #     store refs); the offline build pre-places it and compiles libSDL2.a itself.
+            #     NOT capture the warmed sysroot/*.a: those archives embed the LLVM nix-store path in
+            #     their debug info, so capturing them would make THIS FOD's content (and thus its hash)
+            #     depend on the exact emscripten/LLVM store path — it would churn on every toolchain bump.
+            #     (A recursive FOD *may* legally contain store refs — verified on this box; the issue is
+            #     hash STABILITY, not legality.) The port source is plain text/code; the offline build
+            #     pre-places it and compiles libSDL2.a itself.
             cp -r "$EM_CACHE/ports/." "$out/em-ports/"
             find "$out/em-ports" -maxdepth 1 -name '*.zip' -delete 2>/dev/null || true
 
