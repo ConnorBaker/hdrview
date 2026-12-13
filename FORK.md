@@ -1,10 +1,14 @@
 # Fork notes — MFSR eval dashboard
 
-This is a fork of [wkjarosz/hdrview](https://github.com/wkjarosz/hdrview), customized to **embed
-in the MFSR eval dashboard** (`../mfsr-eval-viz`). Our changes are a clean set of commits on top
-of upstream; **`CMakeLists.txt` is unmodified** (the one upstream host-`strip` POST_BUILD bug —
-it strips `HDRView.html` under emscripten — is patched in-flake via `substituteInPlace`, not in
-the source). All of it is **upstreamable** under HDRView's BSD-3.
+This [fork of HDRView](https://github.com/ConnorBaker/hdrview) supports the MFSR eval dashboard.
+The dashboard flake pins `mfsr/integration`, which merges the following feature branches.
+
+- `mfsr/nix-wasm` packages the Emscripten build for `aarch64-linux`.
+- `mfsr/web-embed` provides the browser comparison hooks.
+- `mfsr/theme` contains the MFSR styling and font notices.
+
+The integration branch uses upstream base `456d334`. The flake works around the native
+post-build `strip` command in that base. Current upstream skips that command for Emscripten.
 
 ## What we changed
 
@@ -35,7 +39,8 @@ nix build .#hdrview-web       # → ./result   (the web build)
 # iterate faster: nix develop -c bash -c "cmake --build --preset emscripten"
 ```
 
-The dashboard serves `result/` on :8090 (`npm run hdrview` over there) and proxies `/hdrview` to
-it same-origin; `mfsr-eval-viz/src/lib/HdrView.svelte` pushes the selected pair's bytes via
-`hdrview_loadfile` then calls the two hooks. **The JS hook names/signatures are the contract with
-the dashboard** — change them here and update the `Module.ccall(...)` calls there in lockstep.
+From the dashboard checkout, run `nix build .#hdrview-web -o result-hdrview` to build the
+locked integration revision, then `nix develop --command npm run hdrview` to serve it.
+Vite proxies `/hdrview` to that server on port 8090. The dashboard pushes the selected pair
+via `hdrview_loadfile` and calls the two hooks. Keep their signatures in sync with
+`mfsr-eval-viz/src/lib/HdrView.svelte`.
