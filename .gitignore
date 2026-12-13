@@ -39,3 +39,9 @@ cmake-build-minsizerel
 cmake-build-relwithdebinfo
 .idea
 .cache
+
+# Nix
+result
+result-*
+.emcache
+.direnv
