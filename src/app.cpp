@@ -450,6 +450,10 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                 m_request_sort = true;
             });
 
+        // If the JS bridge armed a Difference compare (hdrview_set_difference), apply it once the
+        // freshly-loaded pair has landed. Runs after get_loaded_images so num_images() is up to date.
+        process_pending_difference_compare();
+
         draw_tweak_window();
         draw_developer_windows();
     };
