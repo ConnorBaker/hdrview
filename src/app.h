@@ -159,6 +159,15 @@ public:
     Tonemap_   &tonemap() { return m_tonemap; }
     Colormap_   colormap() { return m_colormaps[m_colormap_index]; }
     BlendMode_ &blend_mode() { return m_blend_mode; }
+
+    //! Request (deferred) a clean 2-image Difference comparison of the last two loaded images.
+    //! Image loading is asynchronous (BackgroundImageLoader), so this just arms a request that is
+    //! applied once enough images have actually landed in m_images (see the per-frame pump in run()).
+    //! Used by the JS bridge (hdrview_set_difference) to auto-preset the dashboard's Δ view.
+    void request_difference_compare() { m_pending_difference_compare = true; }
+    //! Process an armed request_difference_compare(): if >= 2 images are loaded, set the last two as
+    //! current (n-2) + reference (n-1) and switch to BlendMode_Difference, then disarm. No-op otherwise.
+    void process_pending_difference_compare();
     bool       &clamp_to_LDR() { return m_clamp_to_LDR; }
     bool       &dithering_on() { return m_dither; }
     bool       &draw_grid_on() { return m_draw_grid; }
@@ -253,6 +262,7 @@ private:
     int             m_colormap_index   = 1;
     bool            m_reverse_colormap = false;
     BlendMode_      m_blend_mode = BlendMode_::BlendMode_Normal; ///< How to blend the current and reference images
+    bool m_pending_difference_compare = false; ///< JS bridge armed a deferred last-two Difference compare
     BackgroundMode_ m_bg_mode =
         BackgroundMode_::BGMode_Dark_Checker;     ///< How the background around the image should be rendered
     float4 m_bg_color = {0.3f, 0.3f, 0.3f, 1.0f}; ///< The background color if m_bg_mode == BGMode_Custom_Color

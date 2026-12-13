@@ -680,3 +680,22 @@ void HDRViewApp::close_all_images()
     m_image_loader.remove_watched_directories([](const fs::path &) { return true; });
     update_visibility(); // this also calls set_image_textures();
 }
+
+void HDRViewApp::process_pending_difference_compare()
+{
+    if (!m_pending_difference_compare)
+        return;
+
+    // Wait until the two freshly-pushed images have actually landed (loading is async). num_images()
+    // only reflects images already moved out of the background loader's pending queue.
+    if (num_images() < 2)
+        return;
+
+    int n = num_images();
+    set_current_image_index(n - 2, true);   // the "ours" / first-of-pair image
+    set_reference_image_index(n - 1, true); // the reference to diff against
+    m_blend_mode                 = BlendMode_Difference;
+    m_pending_difference_compare = false;
+    update_visibility(); // this also calls set_image_textures();
+    spdlog::info("JS bridge: showing Difference of image {} vs reference {}", n - 2, n - 1);
+}
