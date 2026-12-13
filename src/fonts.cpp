@@ -65,9 +65,11 @@ void HDRViewApp::load_fonts()
         return LoadFont(FONT_ICON_FILE_NAME_MY, icon_font_size, iconFontParams);
     };
 
-    m_sans_regular = load_font("fonts/Roboto/Roboto-Regular.ttf");
-    m_sans_bold    = load_font("fonts/Roboto/Roboto-Bold.ttf");
-    m_mono_regular = load_font("fonts/Roboto/RobotoMono-Regular.ttf");
-    m_mono_bold    = load_font("fonts/Roboto/RobotoMono-Bold.ttf");
+    // MFSR dashboard typography: Space Grotesk (display/UI) + Space Mono (data/mono), to match
+    // mfsr-eval-viz. Space Grotesk ships only Regular(400)/Medium(500), so Medium serves as "bold".
+    m_sans_regular = load_font("fonts/Roboto/SpaceGrotesk-Regular.ttf");
+    m_sans_bold    = load_font("fonts/Roboto/SpaceGrotesk-Medium.ttf");
+    m_mono_regular = load_font("fonts/Roboto/SpaceMono-Regular.ttf");
+    m_mono_bold    = load_font("fonts/Roboto/SpaceMono-Bold.ttf");
     spdlog::info("done loading fonts.");
 }
