@@ -49,11 +49,14 @@ vector<ImagePtr> load_image(std::istream &is, std::string_view filename, const I
 
 struct BackgroundImageLoader
 {
+    using ImageLoaded = function<void(ImagePtr)>;
     void background_load(const string filename, const string_view = string_view{}, bool should_select = false,
-                         ImagePtr to_replace = nullptr, const ImageLoadOptions &opts = {});
+                         ImagePtr to_replace = nullptr, const ImageLoadOptions &opts = {},
+                         ImageLoaded first_image_loaded = {});
     void load_recent_file(int index);
     void get_loaded_images(function<void(ImagePtr, ImagePtr, bool)> callback);
-    int  num_pending_images() const { return (int)pending_images.size(); }
+    void discard_pending_images();
+    int  num_pending_images() const;
 
     const set<fs::path> &watched_directories() const { return m_directories; }
     bool                 add_watched_directory(const fs::path &dir, bool ignore_existing);

@@ -27,10 +27,11 @@ post-build `strip` command in that base. Current upstream skips that command for
 - **`src/platform_utils.cpp` + `src/app.{h,cpp}` + `src/app-file-io.cpp`** — two
   `EMSCRIPTEN_KEEPALIVE` JS hooks so the dashboard can drive an automatic **Difference**
   comparison over the existing `hdrview_loadfile` bridge:
-  - `hdrview_clear()` → `close_all_images()` (a fresh slate per scene switch — no accumulation).
-  - `hdrview_set_difference()` → arms a deferred request; a per-frame pump applies current = n-2,
-    reference = n-1, `blend_mode() = BlendMode_Difference` once both **async** image loads land
-    (a synchronous set would race the loader).
+  - `hdrview_clear()` clears the display and deferred comparison and discards pending deliveries.
+    The background loader retains in-flight jobs until they finish.
+  - `hdrview_set_difference()` compares the last two `hdrview_loadfile()` submissions after their
+    first images decode. The `should_select` input selects the current image when only one input
+    requests it. Otherwise, the first submission is current and the second is the reference.
 
 ## Build / serve
 
@@ -44,3 +45,10 @@ locked integration revision, then `nix develop --command npm run hdrview` to ser
 Vite proxies `/hdrview` to that server on port 8090. The dashboard pushes the selected pair
 via `hdrview_loadfile` and calls the two hooks. Keep their signatures in sync with
 `mfsr-eval-viz/src/lib/HdrView.svelte`.
+
+The asynchronous pair selector can be checked with a host C++17 compiler.
+
+```sh
+c++ -std=c++17 -Isrc tests/browser_image_comparison.cpp -o /tmp/hdrview-pair-test
+/tmp/hdrview-pair-test
+```

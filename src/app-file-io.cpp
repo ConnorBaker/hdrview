@@ -681,21 +681,33 @@ void HDRViewApp::close_all_images()
     update_visibility(); // this also calls set_image_textures();
 }
 
+void HDRViewApp::load_browser_image(string filename, string_view buffer, bool should_select)
+{
+    m_image_loader.background_load(std::move(filename), buffer, should_select, nullptr, {},
+                                   m_browser_comparison.submit(should_select));
+}
+
+void HDRViewApp::clear_browser_images()
+{
+    m_image_loader.discard_pending_images();
+    m_browser_comparison.clear();
+    close_all_images();
+}
+
 void HDRViewApp::process_pending_difference_compare()
 {
-    if (!m_pending_difference_compare)
+    auto [current_image, reference_image] = m_browser_comparison.take_ready_pair();
+    if (!current_image || !reference_image)
         return;
 
-    // Wait until the two freshly-pushed images have actually landed (loading is async). num_images()
-    // only reflects images already moved out of the background loader's pending queue.
-    if (num_images() < 2)
+    int current   = image_index(current_image);
+    int reference = image_index(reference_image);
+    if (!is_valid(current) || !is_valid(reference))
         return;
 
-    int n = num_images();
-    set_current_image_index(n - 2, true);   // the "ours" / first-of-pair image
-    set_reference_image_index(n - 1, true); // the reference to diff against
-    m_blend_mode                 = BlendMode_Difference;
-    m_pending_difference_compare = false;
+    set_current_image_index(current, true);
+    set_reference_image_index(reference, true);
+    m_blend_mode = BlendMode_Difference;
     update_visibility(); // this also calls set_image_textures();
-    spdlog::info("JS bridge: showing Difference of image {} vs reference {}", n - 2, n - 1);
+    spdlog::info("JS bridge: showing Difference of image {} vs reference {}", current, reference);
 }
