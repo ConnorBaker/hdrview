@@ -8,11 +8,7 @@
 
   outputs =
     { self, nixpkgs, flake-utils }:
-    # Scope to the system we actually build on: the single fixed-output `cpmSourceCache` hash is
-    # only VERIFIED on aarch64-linux. The captured set is plausibly OS-agnostic (it's source, and the
-    # configure runs the OS-agnostic emscripten preset), but a single-hash FOD is exactly where a
-    # cross-platform assumption bites — so don't claim Darwin/x86 support we haven't reproduced.
-    flake-utils.lib.eachSystem [ "aarch64-linux" ] (
+    flake-utils.lib.eachSystem [ "aarch64-linux" "x86_64-linux" ] (
       system:
       let
         pkgs = import nixpkgs { inherit system; };
