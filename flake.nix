@@ -63,7 +63,11 @@
           # FOD: network allowed, output fixed by content hash.
           outputHashMode = "recursive";
           outputHashAlgo = "sha256";
-          outputHash = "sha256-PUlDugHZ+yOHIBQnPrLpsJD7vA5F5eK8rL4v8aEGf1k=";
+          # The configured cache has host-specific dependency content.
+          outputHash = {
+            aarch64-linux = "sha256-PUlDugHZ+yOHIBQnPrLpsJD7vA5F5eK8rL4v8aEGf1k=";
+            x86_64-linux = "sha256-C7KVUcAW9rMU3YzvAbzfB9fGBEjdeGa5JhYL8hGN15E=";
+          }.${system};
 
           dontConfigure = true;
           dontBuild = true;
