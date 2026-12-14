@@ -4,6 +4,7 @@ This [fork of HDRView](https://github.com/ConnorBaker/hdrview) supports the MFSR
 The dashboard flake pins `mfsr/integration`, which merges the following feature branches.
 
 - `mfsr/nix-wasm` packages the Emscripten build for `aarch64-linux`.
+- `mfsr/nix-wasm-x86` adds the `x86_64-linux` build with its own fixed-output source cache.
 - `mfsr/web-embed` provides the browser comparison hooks.
 - `mfsr/theme` contains the MFSR styling and font notices.
 
