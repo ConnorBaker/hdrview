@@ -1473,6 +1473,8 @@ if(EMSCRIPTEN)
     -sEXPORTED_RUNTIME_METHODS=[ccall,HEAPU8]
     -sEXPORTED_FUNCTIONS=[_main,_malloc,_free]
     -sNO_DISABLE_EXCEPTION_CATCHING
+    # Two native 8K EXRs can exceed the default 2 GiB during decoding.
+    -sMAXIMUM_MEMORY=4GB
     -sMAX_WEBGL_VERSION=2
     -sMIN_WEBGL_VERSION=2
   )
