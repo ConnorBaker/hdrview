@@ -142,23 +142,20 @@ extern "C"
         }
         else
         {
-            hdrview()->load_image(filename, {buffer, buffer_size}, should_select);
+            hdrview()->load_browser_image(filename, {buffer, buffer_size}, should_select);
             return 0;
         }
     }
 
-    // Remove ALL currently-loaded images so a new comparison pair starts from a clean slate (no
-    // accumulation across dashboard scene switches). Call this BEFORE pushing the new pair.
+    // Reset the view, queued image deliveries and comparison before starting a new scene.
     EMSCRIPTEN_KEEPALIVE void hdrview_clear()
     {
         spdlog::info("JS bridge: clearing all images");
-        hdrview()->close_all_images();
+        hdrview()->clear_browser_images();
     }
 
-    // Arm a clean 2-image Difference view of the LAST TWO loaded images: current = n-2, reference =
-    // n-1, blend = Difference. Call this AFTER the two hdrview_loadfile() pushes. Because loading is
-    // asynchronous, the request is deferred and applied on the first frame after both images land —
-    // so it is safe to call immediately after the loadfile() calls return.
+    // Arm a Difference comparison of the last two hdrview_loadfile() submissions. The viewer applies
+    // it after both images are decoded. should_select marks the current image when set on one input.
     EMSCRIPTEN_KEEPALIVE void hdrview_set_difference()
     {
         spdlog::info("JS bridge: arming last-two Difference compare");

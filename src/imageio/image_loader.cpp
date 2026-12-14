@@ -220,6 +220,8 @@ struct BackgroundImageLoader::PendingImages
     bool                    add_to_recent;         ///< Whether to add the loaded images to the recent files list
     bool                    should_select = false; ///< Whether to select the first loaded image
     ImagePtr                to_replace = nullptr;  ///< If not null, this image will be replaced with the loaded images
+    ImageLoaded             first_image_loaded;   ///< Called on the UI thread, with null on decode failure
+    bool                    discarded = false;
     PendingImages(const string &f, const string_view buffer, const fs::path &path, ImageLoadOptions opts,
                   bool recent = true, bool should_select = false, ImagePtr to_replace = nullptr) :
         filename(f), add_to_recent(recent), should_select(should_select), to_replace(to_replace)
@@ -305,23 +307,31 @@ vector<string> BackgroundImageLoader::recent_files_short(int head_length, int ta
 }
 
 void BackgroundImageLoader::background_load(const string filename, const string_view buffer, bool should_select,
-                                            ImagePtr to_replace, const ImageLoadOptions &opts)
+                                            ImagePtr to_replace, const ImageLoadOptions &opts,
+                                            ImageLoaded first_image_loaded)
 {
     if (should_select)
         spdlog::debug("will select image '{}'", filename);
 
     auto load_one = [this](const fs::path &path, const string_view buffer, bool add_to_recent, bool should_select,
-                           ImagePtr to_replace, const ImageLoadOptions &opts)
+                           ImagePtr to_replace, const ImageLoadOptions &opts, const ImageLoaded &notify = {})
     {
         try
         {
-            pending_images.emplace_back(std::make_shared<PendingImages>(path.u8string(), buffer, path, opts,
-                                                                        add_to_recent, should_select, to_replace));
+            // Reserve storage before starting a worker that uses the job's address.
+            if (pending_images.size() == pending_images.capacity())
+                pending_images.reserve(pending_images.size() * 2 + 1);
+            auto completion = notify;
+            auto job = std::make_shared<PendingImages>(path.u8string(), buffer, path, opts, add_to_recent,
+                                                       should_select, to_replace);
+            job->first_image_loaded = std::move(completion);
+            pending_images.emplace_back(std::move(job));
         }
         catch (const std::exception &e)
         {
             spdlog::error("Could not load image \"{}\": {}.", path.u8string(), e.what());
-            return;
+            if (notify)
+                notify(nullptr);
         }
     };
 
@@ -377,7 +387,8 @@ void BackgroundImageLoader::background_load(const string filename, const string_
             // build a combined filename that prepends the zip path to the entry path
             string combined = zip_name + "/" + entry_path.u8string();
             // schedule async load; do not add each entry to recent files
-            load_one(fs::u8path(combined), data, false, select_first && num_images == 0, to_replace, opts);
+            load_one(fs::u8path(combined), data, false, select_first && num_images == 0, to_replace, opts,
+                     num_images == 0 ? first_image_loaded : ImageLoaded{});
             ++num_images;
 
             // If entry_pattern is set, we only want one entry
@@ -408,9 +419,11 @@ void BackgroundImageLoader::background_load(const string filename, const string_
             remove_recent_file(filename);
             if (extract_and_schedule(buffer, filename, should_select, to_replace))
                 add_recent_file(filename);
+            else if (first_image_loaded)
+                first_image_loaded(nullptr);
         }
         else
-            load_one(path, buffer, false, should_select, to_replace, opts);
+            load_one(path, buffer, false, should_select, to_replace, opts, first_image_loaded);
         return;
     }
 #if !defined(__EMSCRIPTEN__)
@@ -566,6 +579,12 @@ void BackgroundImageLoader::get_loaded_images(function<void(ImagePtr, ImagePtr, 
                                             // finalize the computation
                                             p->computation.wait();
 
+                                            if (p->discarded)
+                                                return true;
+
+                                            if (p->first_image_loaded)
+                                                p->first_image_loaded(p->images.empty() ? nullptr : p->images.front());
+
                                             // once the async computation is ready, we can access the resulting
                                             // images and return true to report that we can remove this entry from
                                             // pending_images
@@ -585,6 +604,22 @@ void BackgroundImageLoader::get_loaded_images(function<void(ImagePtr, ImagePtr, 
                                             return true;
                                         }),
                          pending_images.end());
+}
+
+void BackgroundImageLoader::discard_pending_images()
+{
+    // Workers capture their job by address. Keep it alive until the usual drain sees it finish.
+    for (auto &p : pending_images)
+    {
+        p->discarded = true;
+        p->first_image_loaded = {};
+    }
+}
+
+int BackgroundImageLoader::num_pending_images() const
+{
+    return int(std::count_if(pending_images.begin(), pending_images.end(),
+                             [](const auto &p) { return !p->discarded; }));
 }
 
 void BackgroundImageLoader::load_new_and_modified_files()
