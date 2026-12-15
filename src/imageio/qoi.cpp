@@ -4,13 +4,17 @@
 // be found in the LICENSE.txt file.
 //
 
-#include "app.h"
 #include "imgui.h"
 #include "imgui_ext.h"
+#include "save_options.h"
 
-#include "fonts.h"
 
 #include <qoi.h>
+
+#include "imageio/alpha.h"
+#include "imageio/image_loader.h"
+#include "imageio/qoi.h"
+#include "imageio/streams.h"
 
 #include "colorspace.h"
 #include "image.h"
@@ -28,7 +32,6 @@ using namespace std;
 
 struct QOISaveOptions
 {
-    float            gain   = 1.f;
     TransferFunction tf     = TransferFunction::sRGB;
     bool             dither = true; // only used for LDR formats
 };
@@ -60,34 +63,36 @@ vector<ImagePtr> load_qoi_image(istream &is, string_view filename, const ImageLo
     if (!is_qoi_image(is))
         throw invalid_argument{"Invalid magic string"};
 
-    // calculate size of stream
-    is.clear();
-    is.seekg(0, is.end);
-    size_t raw_size = is.tellg();
-    is.seekg(0, is.beg);
+    const StreamBytes raw{is};
 
-    // read in the whole stream
-    vector<char> raw_data(raw_size);
-    is.read(raw_data.data(), raw_size);
-    if ((size_t)is.gcount() != raw_size)
-        throw invalid_argument{
-            fmt::format("Failed to read : {} bytes, read : {} bytes", raw_size, (size_t)is.gcount())};
+    // qoi_decode() sizes its output from the header, so check the dimensions first; bytes 4..12 are
+    // big-endian width and height
+    if (raw.size() >= 12)
+    {
+        auto be32 = [p = raw.data()](size_t o)
+        { return (int64_t)((uint32_t)p[o] << 24 | (uint32_t)p[o + 1] << 16 | (uint32_t)p[o + 2] << 8 | p[o + 3]); };
+        check_image_dimensions(be32(4), be32(8), "QOI");
+    }
 
     qoi_desc                                     desc;
     std::unique_ptr<void, decltype(std::free) *> decoded_data{
-        qoi_decode(raw_data.data(), static_cast<int>(raw_size), &desc, 0), std::free};
+        qoi_decode(raw.data(), static_cast<int>(raw.size()), &desc, 0), std::free};
     if (!decoded_data.get())
         throw invalid_argument{"Failed to decode data from the QOI format."};
 
     int3 size{static_cast<int>(desc.width), static_cast<int>(desc.height), static_cast<int>(desc.channels)};
-    if (product(size) == 0)
-        throw invalid_argument{"Image has zero pixels."};
+    // the dimensions were vetted before decoding; only the channel count is still unchecked
+    if (size.z == 0)
+        throw invalid_argument{"Image has zero channels."};
 
-    auto image                      = make_shared<Image>(size.xy(), size.z);
-    image->filename                 = filename;
-    image->alpha_type               = size.z > 3 ? AlphaType_Straight : AlphaType_None;
+    auto image      = make_shared<Image>(size.xy(), size.z);
+    image->filename = filename;
+    // QOI's spec makes alpha unassociated
+    image->set_transparency(size.z > 3 ? TransparencyType_Straight : TransparencyType_None,
+                            transparency_override_of(opts));
     image->metadata["loader"]       = "qoi";
     image->metadata["pixel format"] = fmt::format("{}-bit (8 bpc)", size.z * 8);
+    image->set_bits_per_sample(8);
 
     TransferFunction tf =
         desc.colorspace == QOI_LINEAR ? TransferFunction{TransferFunction::Linear, 1.f} : TransferFunction::sRGB;
@@ -111,7 +116,7 @@ vector<ImagePtr> load_qoi_image(istream &is, string_view filename, const ImageLo
         image->channels[c].copy_from_interleaved(reinterpret_cast<uint8_t *>(decoded_data.get()), size.x, size.y,
                                                  size.z, c, [](uint8_t v) { return dequantize_full(v); });
     // then apply transfer function
-    if (opts.tf_override.type != TransferFunction::Linear)
+    if (tf.type != TransferFunction::Linear)
     {
         int num_color_channels = size.z >= 3 ? 3 : 1;
         to_linear(image->channels[0].data(), size.z > 1 ? image->channels[1].data() : nullptr,
@@ -131,10 +136,19 @@ void save_qoi_image(const Image &img, ostream &os, string_view filename, const Q
     // get interleaved LDR pixel data
     int  w = 0, h = 0, n = 0;
     auto pixels = img.as_interleaved<uint8_t>(
-        &w, &h, &n, opts->gain,
-        opts->tf.type == TransferFunction::sRGB ? TransferFunction::sRGB : TransferFunction::Linear, opts->dither);
+        &w, &h, &n, opts->tf.type == TransferFunction::sRGB ? TransferFunction::sRGB : TransferFunction::Linear,
+        opts->dither);
 
-    // The QOI image format only supports RGB or RGBA data.
+    // QOI's header describes only 3 = RGB and 4 = RGBA, so widen a narrower group to what the viewport
+    // shows
+    if (n < 3)
+    {
+        const bool gray = n == 1 || group_has_alpha(img.groups[img.selected_group].type);
+        spdlog::warn("QOI stores no grayscale; widening {} channel{} to RGB{}.", n, n == 1 ? "" : "s",
+                     gray && n == 2 ? "A" : "");
+        pixels = widen_to_rgb(pixels.get(), w, h, n, gray, &n);
+    }
+
     if (n != 4 && n != 3)
         throw invalid_argument{
             fmt::format("Invalid number of channels {}. QOI format expects either 3 or 4 channels.", n)};
@@ -160,50 +174,31 @@ void save_qoi_image(const Image &img, ostream &os, string_view filename, const Q
     spdlog::info("Saved QOI image to \"{}\" in {} seconds.", filename, (timer.elapsed() / 1000.f));
 }
 
-void save_qoi_image(const Image &img, ostream &os, string_view filename, float gain, bool sRGB, bool dither)
+void save_qoi_image(const Image &img, ostream &os, string_view filename, bool sRGB, bool dither)
 {
-    QOISaveOptions opts{gain, sRGB ? TransferFunction::sRGB : TransferFunction::Linear, dither};
+    QOISaveOptions opts{sRGB ? TransferFunction::sRGB : TransferFunction::Linear, dither};
     save_qoi_image(img, os, filename, &opts);
 }
 
 // GUI parameter function
-QOISaveOptions *qoi_parameters_gui()
+QOISaveOptions *qoi_parameters_gui(SaveContext &ctx)
 {
-    if (ImGui::PE::Begin("QOI Save Options", ImGuiTableFlags_Resizable | ImGuiTableFlags_NoBordersInBodyUntilResize))
+    if (begin_options_table(ctx))
     {
-        ImGui::TableSetupColumn("one", ImGuiTableColumnFlags_None);
-        ImGui::TableSetupColumn("two", ImGuiTableColumnFlags_WidthStretch);
-
-        ImGui::PE::Entry(
-            "Gain",
-            [&]
-            {
-                ImGui::BeginGroup();
-                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::IconButtonSize().x -
-                                        ImGui::GetStyle().ItemInnerSpacing.x);
-                auto changed = ImGui::SliderFloat("##Gain", &s_opts.gain, 0.1f, 10.0f);
-                ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
-                if (ImGui::IconButton(ICON_MY_EXPOSURE))
-                    s_opts.gain = exp2f(hdrview()->exposure());
-                ImGui::Tooltip("Set gain from the current viewport exposure value.");
-                ImGui::EndGroup();
-                return changed;
-            },
-            "Multiply the pixels by this value before saving.");
-
         ImGui::PE::Entry(
             "Transfer function",
             [&]
             {
                 if (ImGui::BeginCombo("##Transfer function", transfer_function_name(s_opts.tf).c_str()))
                 {
-                    for (int i = TransferFunction::Linear; i <= TransferFunction::DCI_P3; ++i)
+                    for (int i = TransferFunction::Linear; i < TransferFunction::Count; ++i)
                     {
-                        bool is_selected = (s_opts.tf.type == (TransferFunction::Type_)i);
-                        if (ImGui::Selectable(
-                                transfer_function_name({(TransferFunction::Type_)i, s_opts.tf.gamma}).c_str(),
-                                is_selected))
-                            s_opts.tf.type = (TransferFunction::Type_)i;
+                        const auto type = (TransferFunction::Type_)i;
+                        if (!qoi_offers_tf(type))
+                            continue;
+                        bool is_selected = s_opts.tf.type == type;
+                        if (ImGui::Selectable(transfer_function_name(type).c_str(), is_selected))
+                            s_opts.tf = type;
                         if (is_selected)
                             ImGui::SetItemDefaultFocus();
                     }
@@ -211,21 +206,19 @@ QOISaveOptions *qoi_parameters_gui()
                 }
                 return true;
             },
-            "Encode the pixel values using this transfer function.\nWARNING: The QOI image format header can only "
-            "indicate sRGB or Linear transfer functions. If you choose a different transfer function, we will store "
-            "Linear in the QOI header, and the file will likely not be displayed correctly by other software.");
-
-        if (s_opts.tf.type == TransferFunction::Gamma)
-            ImGui::PE::SliderFloat("Gamma", &s_opts.tf.gamma, 0.1f, 5.f, "%.3f", 0,
-                                   "When using a gamma transfer function, this is the gamma value to use.");
+            "Encode the pixel values using this transfer function, which the QOI header records.");
 
         ImGui::PE::Checkbox("Dither", &s_opts.dither);
+
+        if (reset_entry())
+            s_opts = QOISaveOptions{};
 
         ImGui::PE::End();
     }
 
-    if (ImGui::Button("Reset options to defaults"))
-        s_opts = QOISaveOptions{};
-
+    ctx.hdr = false; //< 8-bit, sRGB or linear
     return &s_opts;
 }
+
+bool qoi_offers_tf(TransferFunction tf)
+{ return tf.type == TransferFunction::sRGB || tf.type == TransferFunction::Linear; }

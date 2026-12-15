@@ -72,6 +72,19 @@ json get_raw_info()
 namespace
 {
 
+/// Throws unless the LibRaw linked is the one whose headers this file was compiled against.
+/**
+    HDRView constructs LibRaw objects and reads their imgdata directly, so a library of another version than its
+    headers, which lay those structs out differently, crashes or quietly reads the wrong fields.
+*/
+void require_matching_libraw()
+{
+    if (LibRaw::versionNumber() != LIBRAW_VERSION)
+        throw std::runtime_error(fmt::format("HDRView was compiled against LibRaw {} but is running LibRaw {}; RAW "
+                                             "loading is disabled, since the two lay out their data differently.",
+                                             LIBRAW_VERSION_STR, LibRaw::version()));
+}
+
 // Custom LibRaw datastream that wraps std::std::istream
 class LibRawIStream : public LibRaw_abstract_datastream
 {
@@ -201,6 +214,14 @@ void exif_handler(void *context, int tag, int type, int len, unsigned int ord, v
         ifd_name = fmt::format("TIFF IFD{}", (tag >> 20) - 1);
         ifd_enum = EXIF_IFD_0;
         break;
+    }
+
+    // ExifFormat names nothing outside 1..12, and reading back a value matching no enumerator (as
+    // exif_format_get_size() below does) is undefined. Kodak's KDC files carry types that are not EXIF's.
+    if (type < EXIF_FORMAT_BYTE || type > EXIF_FORMAT_DOUBLE)
+    {
+        spdlog::debug("Skipping EXIF tag 0x{:04x} with unrecognized type {}", actual_tag, type);
+        return;
     }
 
     ExifEntry *entry = exif_entry_new();
@@ -676,14 +697,59 @@ Box2i get_display_window(const libraw_data_t &idata)
 
 } // namespace
 
+// LibRaw's "is this a raw file?" test is a full parse, and its parser will read arbitrary bytes as sensor
+// metadata: a 156-byte corrupted PNG opens as a 3072x2047 "Contax N Digital", costing a full AHD demosaic
+// of an image that isn't there. The dimensions look ordinary; the giveaway is how little data backs them.
+// Measured over 316 real files in 14 formats, a raw carries 0.17 to 6.1 pixels per byte (the high end a
+// Kodak KDC storing JPEG-compressed sensor data), while that PNG wants 40,310.
+static constexpr double k_max_raw_pixels_per_byte = 512.0;
+
+/// Whether \p width by \p height is plausible for a raw file of \p bytes.
+static bool plausible_raw_size(int64_t width, int64_t height, std::streamoff bytes)
+{
+    if (width <= 0 || height <= 0 || bytes <= 0)
+        return false;
+    return double(width) * double(height) <= k_max_raw_pixels_per_byte * double(bytes);
+}
+
+/// Size of \p is in bytes, restoring the stream position.
+static std::streamoff stream_size(std::istream &is)
+{
+    auto pos = is.tellg();
+    is.seekg(0, std::ios::end);
+    auto size = is.tellg();
+    is.clear();
+    is.seekg(pos);
+    return size;
+}
+
 bool is_raw_image(std::istream &is) noexcept
 {
+    try
+    {
+        require_matching_libraw();
+    }
+    catch (const std::exception &e)
+    {
+        static std::once_flag logged;
+        std::call_once(logged, [&] { spdlog::error("{}", e.what()); });
+        return false;
+    }
+
     try
     {
         unique_ptr<LibRaw> raw(new LibRaw());
         LibRawIStream      ds(is);
 
         auto ret = raw->open_datastream(&ds) == LIBRAW_SUCCESS;
+
+        // decline rather than throw, so the loaders after this one still get a look at the file
+        if (ret && !plausible_raw_size(raw->imgdata.sizes.width, raw->imgdata.sizes.height, stream_size(is)))
+        {
+            spdlog::debug("Declining {}x{} raw: too little data to back those dimensions.", raw->imgdata.sizes.width,
+                          raw->imgdata.sizes.height);
+            ret = false;
+        }
 
         is.clear();
         is.seekg(0);
@@ -700,6 +766,7 @@ bool is_raw_image(std::istream &is) noexcept
 vector<ImagePtr> load_raw_image(std::istream &is, string_view filename, const ImageLoadOptions &opts)
 {
     ScopedMDC mdc{"IO", "RAW"};
+    require_matching_libraw();
 
     // Create and configure LibRaw processor (use heap allocation for thread-safe version)
     unique_ptr<LibRaw> raw;
@@ -753,6 +820,12 @@ vector<ImagePtr> load_raw_image(std::istream &is, string_view filename, const Im
     // Open the RAW file using datastream (avoids loading entire file into memory)
     if (auto ret = raw->open_datastream(&libraw_stream); ret != LIBRAW_SUCCESS)
         throw std::runtime_error(fmt::format("Failed to open RAW file: {}", libraw_strerror(ret)));
+
+    // checked again here, since this is reachable without going through is_raw_image()
+    if (!plausible_raw_size(raw->imgdata.sizes.width, raw->imgdata.sizes.height, stream_size(is)))
+        throw std::runtime_error(fmt::format("RAW: {}x{} is too large to be backed by {} bytes.",
+                                             raw->imgdata.sizes.width, raw->imgdata.sizes.height,
+                                             (long long)stream_size(is)));
 
     add_maker_notes(raw, exif_ctx.metadata);
 
@@ -821,6 +894,9 @@ vector<ImagePtr> load_raw_image(std::istream &is, string_view filename, const Im
                 image->partname                 = "main";
                 image->metadata["loader"]       = fmt::format("LibRaw; {}", libraw_unpack_function_name(&idata));
                 image->metadata["pixel format"] = pixel_format;
+                // Demosaicing interpolates between photosites, so the output no longer sits on the sensor's
+                // lattice; 16 is the finest binning the result can justify.
+                image->set_bits_per_sample(16);
                 if (!exif_ctx.metadata.empty())
                     image->metadata["exif"] = exif_ctx.metadata;
 
@@ -896,23 +972,24 @@ vector<ImagePtr> load_raw_image(std::istream &is, string_view filename, const Im
 
             if (pass_cfa_filter)
             {
-                int raw_w = idata.sizes.raw_width;
-                int raw_h = idata.sizes.raw_height;
+                const int raw_w = idata.sizes.raw_width;
+                const int raw_h = idata.sizes.raw_height;
 
                 // Expose the raw CFA data as a grayscale Image if available.
-                if (pass_cfa_filter && idata.rawdata.raw_image && raw_w > 0 && raw_h > 0)
+                if (idata.rawdata.raw_image && raw_w > 0 && raw_h > 0)
                 {
                     auto cfa_img                      = std::make_shared<Image>(int2{raw_w, raw_h}, 1);
                     cfa_img->filename                 = filename;
                     cfa_img->partname                 = "cfa";
                     cfa_img->metadata["loader"]       = "LibRaw (CFA)";
                     cfa_img->metadata["pixel format"] = pixel_format;
+                    cfa_img->set_bits_per_sample(idata.color.raw_bps); //< undemosaiced, still on the lattice
                     if (!exif_ctx.metadata.empty())
                         cfa_img->metadata["exif"] = exif_ctx.metadata;
 
                     // Copy raw ushort values into float buffer without scaling
                     std::vector<float> cfa_pixels((size_t)raw_w * raw_h);
-                    ushort            *rawp = idata.rawdata.raw_image;
+                    const ushort      *rawp = idata.rawdata.raw_image;
 
                     constexpr float scale = 1.0f / 65535.0f;
                     stp::parallel_for(stp::blocked_range<int>(0, raw_w * raw_h, 1024),
@@ -924,7 +1001,18 @@ vector<ImagePtr> load_raw_image(std::istream &is, string_view filename, const Im
                     // Copy into single channel
                     cfa_img->channels[0].copy_from_interleaved<float>(cfa_pixels.data(), raw_w, raw_h, 1, 0,
                                                                       [](float v) { return v; });
-                    cfa_img->display_window = Box2i{{0, 0}, {raw_w, raw_h}};
+
+                    // the whole raw frame is the data window, but LibRaw's unpackers fill only the active
+                    // area, leaving masked columns and rows holding whatever the allocation did (for
+                    // several Olympus bodies, values no 12-bit sensor could produce). Some cameras do
+                    // write optical black there, so keep them, and mark the decoded region as the display
+                    // window.
+                    const int2 active_min{idata.sizes.left_margin, idata.sizes.top_margin};
+                    const int2 active_max{active_min.x + idata.sizes.width, active_min.y + idata.sizes.height};
+                    cfa_img->display_window = (idata.sizes.width > 0 && idata.sizes.height > 0 &&
+                                               active_max.x <= raw_w && active_max.y <= raw_h)
+                                                  ? Box2i{active_min, active_max}
+                                                  : Box2i{{0, 0}, {raw_w, raw_h}};
 
                     images.push_back(cfa_img);
                 }
@@ -991,10 +1079,11 @@ vector<ImagePtr> load_raw_image(std::istream &is, string_view filename, const Im
                 int h = thumb->height;
                 int n = thumb->colors;
 
-                auto timg                                = std::make_shared<Image>(int2{w, h}, n);
-                timg->filename                           = filename;
-                timg->partname                           = fmt::format("thumbnail:{}", ti);
-                timg->metadata["pixel format"]           = fmt::format("{}-bit ({} bpc)", n * thumb->bits, thumb->bits);
+                auto timg                      = std::make_shared<Image>(int2{w, h}, n);
+                timg->filename                 = filename;
+                timg->partname                 = fmt::format("thumbnail:{}", ti);
+                timg->metadata["pixel format"] = fmt::format("{}-bit ({} bpc)", n * thumb->bits, thumb->bits);
+                timg->set_bits_per_sample(thumb->bits);
                 timg->metadata["loader"]                 = "LibRaw";
                 timg->metadata["header"]["Is thumbnail"] = {{"value", true},
                                                             {"string", "Yes"},

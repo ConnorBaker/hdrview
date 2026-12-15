@@ -75,6 +75,22 @@ static std::string_view extract_XMP_content(const string &xmp_blob)
     return sv.substr(first, last - first + 1);
 }
 
+/// Stores `value` under `prefix`.`local`, without assuming what may already be at `prefix`.
+/**
+    An unprefixed attribute of the same name may already have put a plain string there, and indexing into
+    that throws, so fall back to the flat "prefix:local" key, which collides with nothing.
+*/
+static void assign_prefixed(json &result, const std::string &prefix, const std::string &local, json value)
+{
+    if (!result.contains(prefix))
+        result[prefix] = json::object();
+
+    if (result[prefix].is_object())
+        result[prefix][local] = std::move(value);
+    else
+        result[prefix + ":" + local] = std::move(value);
+}
+
 json parse_xml_element(const XMLElement *element, const std::string &parent_ns = "")
 {
     json result;
@@ -97,6 +113,13 @@ json parse_xml_element(const XMLElement *element, const std::string &parent_ns =
     {
         std::string attr_name  = attr->Name();
         std::string attr_value = attr->Value();
+        // namespace declarations describe the document, not the image, and add_xmlns_entries() already
+        // collects them into their own table
+        if (attr_name == "xmlns" || attr_name.rfind("xmlns:", 0) == 0)
+        {
+            attr = attr->Next();
+            continue;
+        }
         // Special-case: preserve the full "xml:lang" key and value instead of
         // splitting into namespace/object. This keeps language tags as plain
         // key/value pairs in the resulting JSON.
@@ -118,11 +141,7 @@ json parse_xml_element(const XMLElement *element, const std::string &parent_ns =
                 if (ns_prefix == current_ns && !current_ns.empty())
                     result[local_name] = attr_value;
                 else
-                {
-                    if (!result.contains(ns_prefix))
-                        result[ns_prefix] = json::object();
-                    result[ns_prefix][local_name] = attr_value;
-                }
+                    assign_prefixed(result, ns_prefix, local_name, attr_value);
             }
             else
                 result[attr_name] = attr_value;
@@ -222,11 +241,7 @@ json parse_xml_element(const XMLElement *element, const std::string &parent_ns =
             if (ns_prefix == current_ns && !current_ns.empty())
                 result[local_name] = child_json;
             else
-            {
-                if (!result.contains(ns_prefix))
-                    result[ns_prefix] = json::object();
-                result[ns_prefix][local_name] = child_json;
-            }
+                assign_prefixed(result, ns_prefix, local_name, child_json);
         }
         else
         {

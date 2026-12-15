@@ -6,6 +6,7 @@
 
 #include "common.h"
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <iomanip>
 #include <sstream>
@@ -110,15 +111,24 @@ bool split_zip_entry(string_view filename, string &zip_path, string &entry_path)
     }
 }
 
+bool is_url(string_view path)
+{
+    auto scheme = to_lower(path.substr(0, 8));
+    return starts_with(scheme, "http://") || starts_with(scheme, "https://");
+}
+
+// The three functions below each stream over `input` line by line. They take a copy rather than reading
+// through input.data(): a string_view need not be null-terminated, so a view over part of a larger buffer
+// would otherwise be read well past its end.
 void process_lines(string_view input, function<void(string_view)> op)
 {
-    istringstream iss(input.data());
+    istringstream iss{string(input)};
     for (string line; getline(iss, line);) op(line);
 }
 
 string add_line_numbers(string_view input)
 {
-    istringstream iss(input.data());
+    istringstream iss{string(input)};
     ostringstream oss;
     size_t        line_number = 1;
 
@@ -138,7 +148,7 @@ string add_line_numbers(string_view input)
 
 string indent(string_view input, bool also_indent_first, int amount)
 {
-    istringstream iss(input.data());
+    istringstream iss{string(input)};
     ostringstream oss;
     string        spacer(amount, ' ');
     bool          first_line = !also_indent_first;
@@ -241,27 +251,62 @@ pair<int, int> find_common_prefix_suffix(const vector<string> &names)
     return {begin_short_offset, end_short_offset};
 }
 
-pair<float, std::string> human_readable_size(size_t bytes)
+vector<string> shorten_names(const vector<string> &names)
 {
-    float              size       = static_cast<float>(bytes);
-    static const char *units[]    = {"B", "kB", "MiB", "GiB", "TiB", "PiB"};
-    int                unit_index = 0;
+    // isalnum() is only defined for values representable as unsigned char, and a byte of a multi-byte UTF-8
+    // character is negative as a plain char.
+    auto is_alnum = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0; };
 
-    while (size >= 1024 && unit_index < 5)
+    auto [begin_short_offset, end_short_offset] = find_common_prefix_suffix(names);
+    // we'll add ellipses, so don't shorten if we don't save much space
+    if (begin_short_offset <= 4)
+        begin_short_offset = 0;
+    if (end_short_offset <= 4)
+        end_short_offset = 0;
+
+    vector<string> short_names;
+    short_names.reserve(names.size());
+    for (const auto &long_name : names)
     {
-        size /= 1024;
-        ++unit_index;
-    }
+        size_t short_begin = (size_t)begin_short_offset;
+        size_t short_end   = std::max(long_name.size() - (size_t)end_short_offset, short_begin);
 
-    return {size, units[unit_index]};
+        // Nothing unique is left: every other name contains this one whole, so fall back to its file name,
+        // which is complete on its own and needs no ellipsis.
+        if (short_begin >= short_end)
+        {
+            short_names.emplace_back(get_filename(long_name));
+            continue;
+        }
+
+        // Extend beginning and ending of short region to entire word/number
+        if (short_begin < long_name.size() && is_alnum(long_name[short_begin]))
+            while (short_begin > 0 && is_alnum(long_name[short_begin - 1])) --short_begin;
+        if (is_alnum(long_name[short_end - 1]))
+            while (short_end < long_name.size() && is_alnum(long_name[short_end])) ++short_end;
+
+        string short_name = long_name.substr(short_begin, short_end - short_begin);
+
+        // add ellipses to indicate where we shortened
+        if (short_begin != 0)
+            short_name = "..." + short_name;
+        if (short_end != long_name.size())
+            short_name += "...";
+
+        short_names.emplace_back(std::move(short_name));
+    }
+    return short_names;
 }
 
 bool natural_less(const string_view a, const string_view b)
 {
+    // see the is_alnum() note in shorten_names()
+    auto is_digit = [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; };
+
     size_t ia = 0, ib = 0;
     while (ia < a.size() && ib < b.size())
     {
-        if (std::isdigit(a[ia]) && std::isdigit(b[ib]))
+        if (is_digit(a[ia]) && is_digit(b[ib]))
         {
             // Skip leading zeros
             size_t za = ia, zb = ib;
@@ -270,9 +315,9 @@ bool natural_less(const string_view a, const string_view b)
 
             // Find the end of the digit sequence
             size_t enda = za;
-            while (enda < a.size() && std::isdigit(a[enda])) ++enda;
+            while (enda < a.size() && is_digit(a[enda])) ++enda;
             size_t endb = zb;
-            while (endb < b.size() && std::isdigit(b[endb])) ++endb;
+            while (endb < b.size() && is_digit(b[endb])) ++endb;
 
             size_t lena = enda - za;
             size_t lenb = endb - zb;
@@ -306,4 +351,13 @@ bool natural_less(const string_view a, const string_view b)
         }
     }
     return a.size() < b.size();
+}
+
+int download_percent_remaining(int64_t bytes_loaded, int64_t total_bytes)
+{
+    if (total_bytes <= 0)
+        return 100; // nothing to measure against yet; leave the bar where it started
+
+    const int64_t remaining = std::max<int64_t>(0, total_bytes - bytes_loaded);
+    return (int)std::min<int64_t>(100, (100 * remaining + total_bytes - 1) / total_bytes);
 }

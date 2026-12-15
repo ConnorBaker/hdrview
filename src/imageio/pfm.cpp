@@ -7,6 +7,8 @@
 #include "pfm.h"
 #include "colorspace.h"
 #include "image.h"
+#include "imageio/image_loader.h"
+#include "save_options.h"
 #include "timer.h"
 #include <cmath>
 #include <cstdint>
@@ -16,9 +18,7 @@
 #include <spdlog/fmt/fmt.h>
 #include <stdexcept>
 
-#include "app.h"
 
-#include "fonts.h"
 #include "imgui.h"
 #include "imgui_ext.h"
 
@@ -26,8 +26,7 @@ using namespace std;
 
 struct PFMSaveOptions
 {
-    float            gain = 1.f;
-    TransferFunction tf   = {TransferFunction::Linear, 1.f};
+    int row_order = 0; ///< 0 for the format's bottom to top, 1 for Photoshop's top to bottom
 };
 
 static PFMSaveOptions s_opts;
@@ -91,6 +90,7 @@ unique_ptr<float[]> load_pfm_image(istream &is, string_view filename, int *width
         float  scale;
 
         is >> magic >> *width >> *height >> scale;
+        check_image_dimensions(*width, *height, "PFM");
 
         if (magic == "Pf")
             *num_channels = 1;
@@ -120,11 +120,17 @@ unique_ptr<float[]> load_pfm_image(istream &is, string_view filename, int *width
         char c;
         while (is.get(c) && c != '\r' && c != '\n');
 
-        // Read the rest of the file
-        is.read(reinterpret_cast<char *>(data.get()), num_bytes);
-        if (is.gcount() < (streamsize)num_bytes)
-            throw invalid_argument{
-                fmt::format("load_pfm_image: Expected {} bytes, but could only read {} bytes", is.gcount(), num_bytes)};
+        // the file stores its rows bottom to top, and data holds them top to bottom
+        const size_t row_floats = size_t(*width) * (*num_channels);
+        size_t       read_bytes = 0;
+        for (int y = *height - 1; y >= 0; --y)
+        {
+            is.read(reinterpret_cast<char *>(data.get() + y * row_floats), row_floats * sizeof(float));
+            read_bytes += is.gcount();
+            if (!is)
+                throw invalid_argument{fmt::format("load_pfm_image: Expected {} bytes, but could only read {} bytes",
+                                                   num_bytes, read_bytes)};
+        }
 
         // multiply data by scale factor
         for (size_t i = 0; i < num_floats; ++i) data[i] = scale * reinterpret_as_host_endian(data[i], big_endian);
@@ -143,10 +149,12 @@ vector<ImagePtr> load_pfm_image(std::istream &is, std::string_view filename, con
 {
     ScopedMDC mdc{"IO", "PFM"};
     int3      size;
-    auto      float_data             = load_pfm_image(is, filename, &size.x, &size.y, &size.z);
-    auto      image                  = make_shared<Image>(size.xy(), size.z);
-    image->filename                  = filename;
-    image->metadata["pixel format"]  = fmt::format("{}-bit (32-bit float per channel)", size.z * 32);
+    auto      float_data            = load_pfm_image(is, filename, &size.x, &size.y, &size.z);
+    auto      image                 = make_shared<Image>(size.xy(), size.z);
+    image->filename                 = filename;
+    image->metadata["loader"]       = "pfm";
+    image->metadata["pixel format"] = fmt::format("{}-bit (32-bit float per channel)", size.z * 32);
+    image->set_bits_per_sample(0); //< floating point
     image->metadata["color profile"] = opts.override_profile
                                            ? color_profile_name(ColorGamut_Unspecified, opts.tf_override)
                                            : color_profile_name(ColorGamut_Unspecified, TransferFunction::Linear);
@@ -162,7 +170,8 @@ vector<ImagePtr> load_pfm_image(std::istream &is, std::string_view filename, con
     return {image};
 }
 
-void write_pfm_image(ostream &os, string_view filename, int width, int height, int num_channels, const float data[])
+void write_pfm_image(ostream &os, string_view filename, int width, int height, int num_channels, const float data[],
+                     bool top_to_bottom)
 {
     if (!os)
         throw invalid_argument(fmt::format("write_pfm_image: Error opening file '{}'", filename));
@@ -193,16 +202,22 @@ void write_pfm_image(ostream &os, string_view filename, int width, int height, i
 
     os << (little_endian ? "-1.0000000\n" : "1.0000000\n");
 
-    os.write((const char *)data, width * height * sizeof(float) * num_channels);
+    // data holds its rows top to bottom, and the file stores them bottom to top unless asked otherwise
+    const size_t row_floats = (size_t)width * num_channels;
+    for (int i = 0; i < height; ++i)
+    {
+        const int y = top_to_bottom ? i : height - 1 - i;
+        os.write((const char *)(data + y * row_floats), (std::streamsize)(row_floats * sizeof(float)));
+    }
 }
 
-void save_pfm_image(const Image &img, ostream &os, string_view filename, float gain, TransferFunction::Type_ tf,
-                    float gamma)
+void save_pfm_image(const Image &img, ostream &os, string_view filename, bool top_to_bottom)
 {
     Timer timer;
     int   w = 0, h = 0, n = 0;
-    auto  pixels = img.as_interleaved<float>(&w, &h, &n, gain, tf, gamma);
-    write_pfm_image(os, filename, w, h, n, pixels.get());
+    // PFM records no transfer function, and is read back as linear
+    auto pixels = img.as_interleaved<float>(&w, &h, &n, TransferFunction::Linear);
+    write_pfm_image(os, filename, w, h, n, pixels.get(), top_to_bottom);
     spdlog::info("Saved PFM image to \"{}\" in {} seconds.", filename, (timer.elapsed() / 1000.f));
 }
 
@@ -211,71 +226,26 @@ void save_pfm_image(const Image &img, ostream &os, string_view filename, const P
     if (!opts)
         throw std::invalid_argument("PFMSaveOptions pointer is null");
 
-    Timer timer;
-    // get interleaved LDR pixel data
-    int  w = 0, h = 0, n = 0;
-    auto pixels = img.as_interleaved<float>(&w, &h, &n, opts->gain, opts->tf);
-    write_pfm_image(os, filename, w, h, n, pixels.get());
-    spdlog::info("Saved PFM image to \"{}\" in {} seconds.", filename, (timer.elapsed() / 1000.f));
+    save_pfm_image(img, os, filename, opts->row_order == 1);
 }
 
 // GUI parameter function
-PFMSaveOptions *pfm_parameters_gui()
+PFMSaveOptions *pfm_parameters_gui(SaveContext &ctx)
 {
-    if (ImGui::PE::Begin("PFM Save Options", ImGuiTableFlags_Resizable | ImGuiTableFlags_NoBordersInBodyUntilResize))
+    // PFM stores linear 32-bit floats; all there is to choose is which way its rows run
+    if (begin_options_table(ctx))
     {
-        ImGui::TableSetupColumn("one", ImGuiTableColumnFlags_None);
-        ImGui::TableSetupColumn("two", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::PE::Combo("Row order", &s_opts.row_order, "Bottom to top (standard)\0Top to bottom (Photoshop)\0", -1,
+                         "Which row the file stores first. The format puts the bottom row first, as most programs "
+                         "expect, but Photoshop reads and writes the top row first.");
 
-        ImGui::PE::Entry(
-            "Gain",
-            [&]
-            {
-                ImGui::BeginGroup();
-                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::IconButtonSize().x -
-                                        ImGui::GetStyle().ItemInnerSpacing.x);
-                auto changed = ImGui::SliderFloat("##Gain", &s_opts.gain, 0.1f, 10.0f);
-                ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
-                if (ImGui::IconButton(ICON_MY_EXPOSURE))
-                    s_opts.gain = exp2f(hdrview()->exposure());
-                ImGui::Tooltip("Set gain from the current viewport exposure value.");
-                ImGui::EndGroup();
-                return changed;
-            },
-            "Multiply the pixels by this value before saving.");
+        if (reset_entry())
+            s_opts = PFMSaveOptions{};
 
-        ImGui::PE::Entry(
-            "Transfer function",
-            [&]
-            {
-                if (ImGui::BeginCombo("##Transfer function", transfer_function_name(s_opts.tf).c_str()))
-                {
-                    for (int i = TransferFunction::Linear; i <= TransferFunction::DCI_P3; ++i)
-                    {
-                        bool is_selected = (s_opts.tf.type == (TransferFunction::Type_)i);
-                        if (ImGui::Selectable(
-                                transfer_function_name({(TransferFunction::Type_)i, s_opts.tf.gamma}).c_str(),
-                                is_selected))
-                            s_opts.tf.type = (TransferFunction::Type_)i;
-                        if (is_selected)
-                            ImGui::SetItemDefaultFocus();
-                    }
-                    ImGui::EndCombo();
-                }
-                return true;
-            },
-            "Encode the pixel values using this transfer function.\nWARNING: values in a PFM "
-            "file are typically assumed linear, and there is no way to signal in the file "
-            "that the values are encoded with a different transfer function.");
-
-        if (s_opts.tf.type == TransferFunction::Gamma)
-            ImGui::PE::SliderFloat("Gamma", &s_opts.tf.gamma, 0.1f, 5.f, "%.3f", 0,
-                                   "When using a gamma transfer function, this is the gamma value to use.");
         ImGui::PE::End();
     }
-
-    if (ImGui::Button("Reset options to defaults"))
-        s_opts = PFMSaveOptions{};
-
+    ctx.hdr = true;
     return &s_opts;
 }
+
+bool pfm_offers_tf(TransferFunction tf) { return tf.type == TransferFunction::Linear; }
