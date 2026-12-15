@@ -1,5 +1,10 @@
 #include "app.h"
+#include "clipboard/clipboard.h"
+#include "edit/tools/annotate.h"
 
+#include <algorithm>
+
+#include "chromaticity.h"
 #include "dithermatrix256.h"
 #include "fonts.h"
 #include "image.h"
@@ -8,13 +13,12 @@
 #include "platform_utils.h"
 #include <hello_imgui/dpi_aware.h>
 #include <hello_imgui/hello_imgui.h>
+#include <numeric>
 
 #include <ImfThreading.h>
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
-#else
-#include "portable-file-dialogs.h"
 #endif
 
 #ifdef HELLOIMGUI_USE_GLFW3
@@ -32,7 +36,7 @@ using namespace HelloImGui;
 static HDRViewApp *g_hdrview = nullptr;
 
 void init_hdrview(optional<float> exposure, optional<float> gamma, optional<bool> dither, optional<bool> force_sdr,
-                  optional<bool> apple_keys, const vector<string> &in_files)
+                  optional<bool> apple_keys, optional<int> verbosity, const vector<string> &in_files)
 {
     if (g_hdrview)
     {
@@ -45,14 +49,40 @@ void init_hdrview(optional<float> exposure, optional<float> gamma, optional<bool
     spdlog::info("Overriding dither: {}", dither.has_value());
     spdlog::info("Forcing SDR: {}", force_sdr.has_value());
     spdlog::info("Overriding Apple-keyboard behavior: {}", apple_keys.has_value());
+    spdlog::info("Overriding verbosity: {}", verbosity.has_value());
 
-    g_hdrview = new HDRViewApp(exposure, gamma, dither, force_sdr, apple_keys, in_files);
+    g_hdrview = new HDRViewApp(exposure, gamma, dither, force_sdr, apple_keys, verbosity, in_files);
+
+    // load after g_hdrview is set: session loading calls hdrview()
+    g_hdrview->load_images(in_files);
 }
 
 HDRViewApp *hdrview() { return g_hdrview; }
 
+const char *mouse_mode_action_name(MouseMode m)
+{
+    return hdrview()->toolbox()[m].info().name.c_str();
+}
+
 HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gamma, optional<bool> force_dither,
-                       optional<bool> force_sdr, optional<bool> force_apple_keys, vector<string> in_files)
+                       optional<bool> force_sdr, optional<bool> force_apple_keys, optional<int> force_verbosity,
+                       vector<string> in_files)
+{
+    setup_window_and_backend(force_sdr);
+    setup_hello_imgui_params();
+    m_edit_commands = all_edit_commands();
+    create_tools();
+
+    auto window_setup = setup_dockable_windows();
+    setup_platform_backend_callbacks(in_files);
+    setup_persistence_callbacks(force_exposure, force_gamma, force_dither, force_apple_keys, force_verbosity);
+    setup_imgui_style_callbacks();
+    setup_frame_callbacks();
+    setup_dialogs(in_files);
+    setup_actions(window_setup.mod_key, window_setup.window_info);
+}
+
+void HDRViewApp::setup_window_and_backend(optional<bool> force_sdr)
 {
 #if defined(__EMSCRIPTEN__) && !defined(HELLOIMGUI_EMSCRIPTEN_PTHREAD)
     // if threading is disabled, create no threads
@@ -76,18 +106,48 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
     // m_params.dpiAwareParams.fontRenderingScale  = 0.5f;
 #endif
 
-    bool use_edr = hasEdrSupport() && !force_sdr;
+    // Whether it is worth asking for a floating-point framebuffer at all. Only macOS can answer up front:
+    // hasEdrSupport() inspects the attached NSScreens' EDR headroom. Elsewhere the display's capabilities are
+    // window-scoped and there is no window yet, so we ask and find out afterwards (see m_float_buffer, set in
+    // PostInit_AddPlatformBackendCallbacks below).
+    m_force_sdr = force_sdr.value_or(false);
+    if (m_force_sdr)
+        spdlog::info("Forcing SDR display mode.");
 
-    if (force_sdr)
-        spdlog::info("Forcing SDR display mode (display {} support EDR mode)",
-                     hasEdrSupport() ? "would otherwise" : "would not anyway");
+#if defined(__APPLE__)
+    const bool want_float_buffer = hasEdrSupport() && !m_force_sdr;
+#else
+    const bool want_float_buffer = !m_force_sdr;
+#endif
 
-    m_params.rendererBackendOptions.requestFloatBuffer = use_edr;
-    spdlog::info("Launching GUI with {} display support.", use_edr ? "EDR" : "SDR");
-    spdlog::info("Creating a {} framebuffer.", m_params.rendererBackendOptions.requestFloatBuffer
-                                                   ? "floating-point precision"
-                                                   : "standard precision");
+    m_params.rendererBackendOptions.requestFloatBuffer = want_float_buffer;
 
+#if defined(GLFW_WAYLAND_COLOR_MANAGEMENT)
+    // Wayland only negotiates a color space for our surface if color management is enabled before
+    // glfwInit(), and it defaults off. Init hints are written to a file-static that glfwInit() copies in, so
+    // setting it here -- before HelloImGui::Run() -- is the documented way to do this from an application
+    // and needs no cooperation from Hello ImGui.
+    //
+    // Gated on wanting a float buffer: once color management is on, the compositor tags every surface's
+    // color space, not just float-buffer ones, so an ordinary SDR window could get negotiated into a
+    // non-default color space for no benefit.
+    if (want_float_buffer)
+        glfwInitHint(GLFW_WAYLAND_COLOR_MANAGEMENT, GLFW_TRUE);
+#endif
+
+#if defined(HELLOIMGUI_HAS_OPENGL) && !defined(__EMSCRIPTEN__)
+    // Our generated desktop shaders are GLSL 4.10 (see sokol_shdc_generate() in CMakeLists.txt), so
+    // request a matching context instead of Hello ImGui's default 3.3 core. GlslVersion is left
+    // alone: it configures ImGui's own shaders, whose default is still valid under 4.1 core.
+    m_params.rendererBackendOptions.openGlOptions.MajorVersion = 4;
+    m_params.rendererBackendOptions.openGlOptions.MinorVersion = 1;
+#endif
+
+    spdlog::info("Requesting a {} framebuffer.", want_float_buffer ? "floating-point precision" : "standard precision");
+}
+
+void HDRViewApp::setup_hello_imgui_params()
+{
     // set up HelloImGui parameters
     m_params.appWindowParams.windowGeometry.size     = {1200, 800};
     m_params.appWindowParams.windowTitle             = "HDRView";
@@ -131,21 +191,15 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
     m_params.imGuiWindowParams.showStatusBar  = false;
     m_params.imGuiWindowParams.showStatus_Fps = false;
     m_params.callbacks.ShowStatus             = [this]() { draw_status_bar(); };
+}
 
+HDRViewApp::WindowSetupInfo HDRViewApp::setup_dockable_windows()
+{
     //
     // Dockable windows
     //
 
-    DockableWindow histogram_window{"Histogram", "HistogramSpace", [this]
-                                    {
-                                        if (auto img = current_image())
-                                            img->draw_histogram();
-                                    }};
-    DockableWindow channel_stats_window{"Channel statistics", "HistogramSpace", [this]
-                                        {
-                                            if (auto img = current_image())
-                                                return img->draw_channel_stats();
-                                        }};
+    DockableWindow statistics_window{"Pixel statistics", "RightSpace", [this] { draw_statistics_window(); }};
     DockableWindow file_window{"Images", "ImagesSpace", [this] { draw_file_window(); }};
     file_window.focusWindowAtNextFrame = true;
 
@@ -159,16 +213,43 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                                          if (auto img = current_image())
                                              return img->draw_colorspace();
                                      }};
-    colorspace_window.imGuiWindowFlags = ImGuiWindowFlags_HorizontalScrollbar;
+    // The vertical scrollbar is unconditional: the chromaticity diagram's height is locked to the available
+    // width, so a scrollbar toggling in and out would resize the diagram, which can toggle it again every frame.
+    colorspace_window.imGuiWindowFlags =
+        ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_AlwaysVerticalScrollbar;
 
-    DockableWindow pixel_inspector_window{"Pixel inspector", "RightBottomSpace",
-                                          [this] { draw_pixel_inspector_window(); }};
+    // Hidden by default, like the log: an image with no history has nothing to show, and the Edit menu
+    // already names what undo and redo would do.
+    DockableWindow history_window{"History", "RightBottomSpace", [this] { draw_history_window(); }, false};
+
+    // Hidden by default, like the history: an image with no annotations has nothing to show, and the tool
+    // palette is how the feature is reached.
+    DockableWindow annotations_window{"Annotations", "RightBottomSpace",
+                                      [this]
+                                      {
+                                          ToolContext ctx = tool_context();
+                                          annotate_tool(m_toolbox).draw_panel(ctx);
+                                      },
+                                      false};
+
+    // Hidden by default: the toolbar's highlights button shows the same settings as a popup, and their pop-out
+    // button opens this panel in its place until it is closed.
+    DockableWindow highlights_window{"Highlights", "RightSpace", [this] { draw_highlight_settings(true); }, false};
+
     DockableWindow log_window{
         "Log", "LogSpace",
         [this] { ImGui::GlobalSpdLogWindow().draw(font("mono regular"), ImGui::GetStyle().FontSizeBase); }, false};
 
 #if !defined(__EMSCRIPTEN__)
-    DockableWindow watched_folders_window{"Watched Folders", "ImagesSpace", [this] { m_image_loader.draw_gui(); }};
+    // Both halves of this window are images that arrive without being opened: a folder being watched, and a
+    // renderer pushing pixels in. The window keeps its name so existing saved layouts still place it.
+    DockableWindow watched_folders_window{"Watched Folders", "WatchedFoldersSpace", [this]
+                                          {
+#if HDRVIEW_ENABLE_IPC
+                                              draw_ipc_gui();
+#endif
+                                              m_image_loader.draw_gui();
+                                          }};
 #endif
 
 #ifdef _WIN32
@@ -178,49 +259,121 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
 #endif
 
     // docking layouts
-    struct DockableWindowExtraInfo
-    {
-        ImGuiKeyChord chord = ImGuiKey_None;
-        const char   *icon  = nullptr;
-    };
-
-    m_params.dockingParams.layoutName      = "Standard";
-    m_params.dockingParams.dockableWindows = {histogram_window,
-                                              channel_stats_window,
+    m_params.dockingParams.layoutName      = "Pixel peeper";
+    m_params.dockingParams.dockableWindows = {statistics_window,
                                               file_window,
                                               info_window,
                                               colorspace_window,
-                                              pixel_inspector_window,
+                                              history_window,
+                                              annotations_window,
+                                              highlights_window,
                                               log_window
 #if !defined(__EMSCRIPTEN__)
                                               ,
                                               watched_folders_window
 #endif
     };
-    DockableWindowExtraInfo window_info[] = {{ImGuiKey_F5, ICON_MY_HISTOGRAM_WINDOW},
-                                             {ImGuiKey_F6, ICON_MY_STATISTICS_WINDOW},
-                                             {ImGuiKey_F7, ICON_MY_FILES_WINDOW},
-                                             {ImGuiMod_Ctrl | ImGuiKey_I, ICON_MY_INFO_WINDOW},
-                                             {ImGuiKey_F8, ICON_MY_COLORSPACE_WINDOW},
-                                             {ImGuiKey_F9, ICON_MY_INSPECTOR_WINDOW},
-                                             {modKey | ImGuiKey_GraveAccent, ICON_MY_LOG_WINDOW}
+    auto log_window_it =
+        std::find_if(m_params.dockingParams.dockableWindows.begin(), m_params.dockingParams.dockableWindows.end(),
+                     [](const DockableWindow &w) { return w.label == "Log"; });
+    m_log_window = log_window_it != m_params.dockingParams.dockableWindows.end() ? &*log_window_it : nullptr;
+    auto highlights_window_it =
+        std::find_if(m_params.dockingParams.dockableWindows.begin(), m_params.dockingParams.dockableWindows.end(),
+                     [](const DockableWindow &w) { return w.label == "Highlights"; });
+    m_highlights_window =
+        highlights_window_it != m_params.dockingParams.dockableWindows.end() ? &*highlights_window_it : nullptr;
+
+    // Order here must match the order of dockableWindows above.
+    vector<DockableWindowExtraInfo> window_info = {{ImGuiKey_F6, ICON_MY_STATISTICS_WINDOW},
+                                                   {ImGuiKey_F7, ICON_MY_FILES_WINDOW},
+                                                   {ImGuiMod_Ctrl | ImGuiKey_I, ICON_MY_INFO_WINDOW},
+                                                   {ImGuiKey_F8, ICON_MY_COLORSPACE_WINDOW},
+                                                   {ImGuiKey_F9, ICON_MY_HISTORY},
+                                                   {ImGuiKey_F10, ICON_MY_ANNOTATE},
+                                                   {ImGuiKey_None, ICON_MY_HDR_ON},
+                                                   {modKey | ImGuiKey_GraveAccent, ICON_MY_LOG_WINDOW}
 #if !defined(__EMSCRIPTEN__)
-                                             ,
-                                             {ImGuiKey_None, ICON_MY_ADD_WATCHED_FOLDER}
+                                                   ,
+                                                   {ImGuiKey_None, ICON_MY_ADD_WATCHED_FOLDER}
 #endif
     };
 
-    m_params.dockingParams.dockingSplits = {DockingSplit{"MainDockSpace", "HistogramSpace", ImGuiDir_Left, 0.2f},
-                                            DockingSplit{"HistogramSpace", "ImagesSpace", ImGuiDir_Down, 0.75f},
-                                            DockingSplit{"MainDockSpace", "LogSpace", ImGuiDir_Down, 0.25f},
-                                            DockingSplit{"MainDockSpace", "RightSpace", ImGuiDir_Right, 0.25f},
-                                            DockingSplit{"RightSpace", "RightBottomSpace", ImGuiDir_Down, 0.5f}};
+    // Left column: "Images" occupies the top 80%, "Watched Folders" the bottom 20%. Each dock space holds a
+    // single window, so auto-hide their tab bars. The right column is split off before the log, so the log
+    // runs under the image alone; its own bottom fifth holds the panels that belong to an image.
+    std::vector<DockingSplit> docking_splits = {
+        DockingSplit{"MainDockSpace", "ImagesSpace", ImGuiDir_Left, 0.2f, ImGuiDockNodeFlags_AutoHideTabBar},
+        DockingSplit{"ImagesSpace", "WatchedFoldersSpace", ImGuiDir_Down, 0.2f, ImGuiDockNodeFlags_AutoHideTabBar},
+        DockingSplit{"MainDockSpace", "RightSpace", ImGuiDir_Right, 0.25f},
+        DockingSplit{"RightSpace", "RightBottomSpace", ImGuiDir_Down, 0.2f},
+        DockingSplit{"MainDockSpace", "LogSpace", ImGuiDir_Down, 0.25f}};
+    m_params.dockingParams.dockingSplits = docking_splits;
 
+    // Builds an alternate layout from the same dockable windows as the default one, letting `customize`
+    // override each copy's dockSpaceName/isVisible/etc.
+    auto make_layout = [&](string name, vector<DockingSplit> splits, auto &&customize)
+    {
+        DockingParams p;
+        p.layoutName      = std::move(name);
+        p.dockingSplits   = std::move(splits);
+        p.dockableWindows = m_params.dockingParams.dockableWindows;
+        for (auto &w : p.dockableWindows) customize(w);
+        return p;
+    };
+
+    // "Image browser": the panel geometry of "Pixel peeper", but only Images/Watched Folders start open.
+    DockingParams image_browser_layout =
+        make_layout("Image browser", docking_splits,
+                    [](DockableWindow &w) { w.isVisible = (w.label == "Images" || w.label == "Watched Folders"); });
+
+    // "Metadata": Images and Watched Folders tabbed together atop the left column, Info below them, Log along
+    // the bottom; only those three start open.
+    DockingParams metadata_layout =
+        make_layout("Metadata",
+                    {DockingSplit{"MainDockSpace", "ImagesSpace", ImGuiDir_Left, 0.2f},
+                     DockingSplit{"ImagesSpace", "InfoSpace", ImGuiDir_Down, 0.54f, ImGuiDockNodeFlags_AutoHideTabBar},
+                     DockingSplit{"MainDockSpace", "RightSpace", ImGuiDir_Right, 0.25f},
+                     DockingSplit{"RightSpace", "RightBottomSpace", ImGuiDir_Down, 0.2f},
+                     DockingSplit{"MainDockSpace", "LogSpace", ImGuiDir_Down, 0.25f}},
+                    [](DockableWindow &w)
+                    {
+                        if (w.label == "Watched Folders")
+                            w.dockSpaceName = "ImagesSpace";
+                        else if (w.label == "Info")
+                            w.dockSpaceName = "InfoSpace";
+                        w.isVisible = (w.label == "Images" || w.label == "Info" || w.label == "Watched Folders");
+                    });
+
+    m_params.alternativeDockingLayouts = {image_browser_layout, metadata_layout};
+
+    return {modKey, window_info};
+}
+
+void HDRViewApp::setup_platform_backend_callbacks(vector<string> in_files)
+{
 #if defined(HELLOIMGUI_USE_GLFW3)
     m_params.callbacks.PostInit_AddPlatformBackendCallbacks = [this, in_files]
     {
+        // GLFW's messages join HDRView's log, where a platform's lacking a feature (the web's GLFW reports each one
+        // as a warning, code 0) is a detail for the debug log rather than an error
+        glfwSetErrorCallback(
+            [](int code, const char *description)
+            {
+                string_view text{description ? description : ""};
+                while (!text.empty() && text.back() == '\n') text.remove_suffix(1);
+#ifdef GLFW_FEATURE_UNAVAILABLE // GLFW 3.4 on
+                if (code == GLFW_FEATURE_UNAVAILABLE)
+                    code = 0;
+#endif
+                if (code == 0)
+                    spdlog::debug("GLFW: {}", text);
+                else
+                    spdlog::error("GLFW error {}: {}", code, text);
+            });
+
+#if !defined(__EMSCRIPTEN__)
+        // a web page's drops reach hdrview_loadfile() through the page's own handler instead
         spdlog::trace("Registering glfw drop callback");
-        // spdlog::trace("m_params.backendPointers.glfwWindow: {}", m_params.backendPointers.glfwWindow);
         glfwSetDropCallback((GLFWwindow *)m_params.backendPointers.glfwWindow,
                             [](GLFWwindow *, int count, const char **filenames)
                             {
@@ -229,6 +382,46 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                                 for (int i = 0; i < count; ++i) arg[i] = filenames[i];
                                 hdrview()->load_images(arg);
                             });
+#endif
+
+#if !defined(__EMSCRIPTEN__)
+        // Without file dialogs no file can be opened or saved through the menus, which is better learned now than
+        // with work to save, so this is an error, and their actions are disabled saying why.
+        const auto disable = [this](std::initializer_list<const char *> names, const std::string &why)
+        {
+            for (const char *name : names)
+            {
+                auto &a   = m_actions.at(name);
+                a.enabled = [] { return false; };
+                a.tooltip = why;
+            }
+        };
+        if (const std::string &problem = init_file_dialogs(); !problem.empty())
+        {
+            spdlog::error("File dialogs are unavailable: {}. Images can still be opened by dragging them onto the "
+                          "window or naming them on the command line.",
+                          problem);
+            disable({"Open image...", "Open folder...", "Add watched folder...", "Save session...", "Load session...",
+                     "Export session bundle..."},
+                    fmt::format("File dialogs are unavailable: {}.", problem));
+        }
+        else if (const std::string &folder_problem = folder_dialog_problem(); !folder_problem.empty())
+        {
+            spdlog::error("Folder dialogs are unavailable: {}.", folder_problem);
+            disable({"Open folder...", "Add watched folder..."},
+                    fmt::format("Folder dialogs are unavailable: {}.", folder_problem));
+        }
+#endif
+
+        // Hello ImGui clears requestFloatBuffer when the request could not be satisfied, so by now this is
+        // the achieved framebuffer, not the one we asked for.
+        m_float_buffer = m_params.rendererBackendOptions.requestFloatBuffer;
+        spdlog::info("Got a {} framebuffer.", m_float_buffer ? "floating-point precision" : "standard precision");
+
+        // Seed the display color space before the first frame; update_colorpass() re-queries it every frame.
+        m_display_cs = query_display_colorspace(m_params.backendPointers.glfwWindow);
+        spdlog::info("Display color space is {} ({} HDR).", m_display_cs.name(),
+                     supports_hdr() ? "supports" : "does not support");
 #ifdef __APPLE__
         // On macOS, the mechanism for opening an application passes filenames
         // through the NS api rather than CLI arguments, which means we need
@@ -242,7 +435,7 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
         // ignore it and rely on that mechanism to load the files
         if (in_files.empty())
         {
-            const char *const *opened_files = glfwGetCocoaOpenedFilenames();
+            const char *const *opened_files = glfwGetOpenedFilenames();
             if (opened_files)
             {
                 spdlog::debug("Passing files in through the NS api...");
@@ -257,7 +450,7 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
         //    b) launches HDRView with files (either from the command line or Finder) when another instance is
         //    already
         //       running
-        glfwSetCocoaOpenedFilenamesCallback(
+        glfwSetOpenedFilenamesCallback(
             [](const char *image_file)
             {
                 spdlog::debug("Receiving an app drag-drop event through the NS api for file '{}'", image_file);
@@ -266,51 +459,34 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
 #endif
     };
 #endif
+}
 
+void HDRViewApp::setup_persistence_callbacks(optional<float> force_exposure, optional<float> force_gamma,
+                                             optional<bool> force_dither, optional<bool> force_apple_keys,
+                                             optional<int> force_verbosity)
+{
     //
     // Load user settings at `PostInit` and save them at `BeforeExit`
     //
 
     m_params.iniFolderType      = IniFolderType::AppUserConfigFolder;
     m_params.iniFilename        = "HDRView/settings.ini";
-    m_params.callbacks.PostInit = [this, force_exposure, force_gamma, force_dither, force_apple_keys]
+    m_params.callbacks.PostInit = [this, force_exposure, force_gamma, force_dither, force_apple_keys, force_verbosity]
     {
-        setup_imgui_clipboard();
+#if defined(__EMSCRIPTEN__)
+        // see platform_utils
+        install_touch_handlers();
+        install_navigation_guard();
+#endif
 
-        spdlog::info("Loading user settings from '{}'", IniSettingsLocation(m_params));
+        spdlog::info("Loading user settings from '{}'", IniSettingsLocation(m_params).value_or("(disabled)"));
 
         auto s = LoadUserPref("UserSettings");
         if (!s.empty())
         {
             try
             {
-                json j = json::parse(s);
-                spdlog::debug("Restoring recent file list...");
-                m_image_loader.set_recent_files(j.value<vector<string>>("recent files", {}));
-                m_bg_mode = (BackgroundMode_)clamp(j.value<int>("background mode", (int)m_bg_mode), (int)BGMode_Black,
-                                                   (int)BGMode_COUNT - 1);
-                m_bg_color.xyz() = j.value<float3>("background color", m_bg_color.xyz());
-
-                m_draw_data_window    = j.value<bool>("draw data window", m_draw_data_window);
-                m_draw_display_window = j.value<bool>("draw display window", m_draw_display_window);
-                m_auto_fit_data       = j.value<bool>("auto fit data window", m_auto_fit_data);
-                m_auto_fit_display    = j.value<bool>("auto fit display window", m_auto_fit_display);
-                m_auto_fit_selection  = j.value<bool>("auto fit selection", m_auto_fit_selection);
-                m_draw_pixel_info     = j.value<bool>("draw pixel info", m_draw_pixel_info);
-                m_draw_grid           = j.value<bool>("draw pixel grid", m_draw_grid);
-                m_exposure_live = m_exposure = j.value<float>("exposure", m_exposure);
-                m_gamma_live = m_gamma = j.value<float>("gamma", m_gamma);
-                m_tonemap              = j.value<Tonemap_>("tonemap", m_tonemap);
-                m_clamp_to_LDR         = j.value<bool>("clamp to LDR", m_clamp_to_LDR);
-                m_dither               = j.value<bool>("dither", m_dither);
-                m_file_list_mode       = j.value<int>("file list mode", m_file_list_mode);
-                m_short_names          = j.value<bool>("short names", m_short_names);
-                m_draw_clip_warnings   = j.value<bool>("draw clip warnings", m_draw_clip_warnings);
-                m_show_FPS             = j.value<bool>("show FPS", m_show_FPS);
-                m_clip_range           = j.value<float2>("clip range", m_clip_range);
-                m_playback_speed       = j.value<float>("playback speed", m_playback_speed);
-                m_colormap_index       = clamp<int>(j.value<int>("colormap index", 0), 0, std::size(m_colormaps));
-                m_show_developer_menu  = j.value<bool>("show developer menu", m_show_developer_menu);
+                apply_user_settings(json::parse(s));
             }
             catch (json::exception &e)
             {
@@ -326,10 +502,14 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
 
         if (force_exposure.has_value())
             m_exposure_live = m_exposure = *force_exposure;
+        // Only the floor: gamma is inverted before use, so zero divides by zero and a negative value sends
+        // a black pixel to infinity. Large values are just steep curves and are left alone.
         if (force_gamma.has_value())
-            m_gamma_live = m_gamma = *force_gamma;
+            m_gamma_live = m_gamma = std::max(MIN_GAMMA, *force_gamma);
         if (force_dither.has_value())
             m_dither = *force_dither;
+        if (force_verbosity.has_value())
+            ImGui::SetLogVerbosity(spdlog::level::level_enum(*force_verbosity));
 
         auto is_safari = host_is_safari();
         auto is_apple  = host_is_apple();
@@ -344,44 +524,136 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                      ImGui::GetIO().ConfigMacOSXBehaviors ? "Apple" : "Windows/Linux");
     };
 
-    m_params.callbacks.BeforeExit = [this]
+    // Every request to quit (the Quit command, and the window's close button, Cmd-Q or Alt-F4, which Hello ImGui
+    // passes here from its event polling) asks first when images have unsaved edits: it is refused, and the
+    // "Discard unsaved changes?" prompt quits once answered. No ImGui calls here, since polling precedes the frame.
+    m_params.callbacks.ConfirmExit = [this]
     {
-        Image::cleanup_default_textures();
-        Colormap::cleanup();
+        if (!any_image_modified())
+            return true;
 
-        spdlog::info("Saving user settings to '{}'", IniSettingsLocation(m_params));
-
-        json j;
-        j["recent files"]            = m_image_loader.recent_files();
-        j["background mode"]         = (int)m_bg_mode;
-        j["background color"]        = m_bg_color.xyz();
-        j["draw data window"]        = m_draw_data_window;
-        j["draw display window"]     = m_draw_display_window;
-        j["auto fit data window"]    = m_auto_fit_data;
-        j["auto fit display window"] = m_auto_fit_display;
-        j["auto fit selection"]      = m_auto_fit_selection;
-        j["draw pixel info"]         = m_draw_pixel_info;
-        j["draw pixel grid"]         = m_draw_grid;
-        j["exposure"]                = m_exposure;
-        j["gamma"]                   = m_gamma;
-        j["tonemap"]                 = m_tonemap;
-        j["clamp to LDR"]            = m_clamp_to_LDR;
-        j["dither"]                  = m_dither;
-        j["verbosity"]               = spdlog::get_level();
-        j["file list mode"]          = m_file_list_mode;
-        j["short names"]             = m_short_names;
-        j["draw clip warnings"]      = m_draw_clip_warnings;
-        j["show FPS"]                = m_show_FPS;
-        j["clip range"]              = m_clip_range;
-        j["show developer menu"]     = m_show_developer_menu;
-        j["playback speed"]          = m_playback_speed;
-        j["colormap index"]          = m_colormap_index;
-
-        m_theme.save(j, m_params.dpiAwareParams.dpiWindowSizeFactor);
-
-        SaveUserPref("UserSettings", j.dump(4));
+        m_pending_discard                       = PendingDiscard::Quit;
+        dialog("Discard unsaved changes?").open = true;
+        return false;
     };
 
+    m_params.callbacks.BeforeExit = [this]
+    {
+#if !defined(__EMSCRIPTEN__)
+        quit_file_dialogs();
+#endif
+        Image::cleanup_default_textures();
+        Colormap::cleanup();
+        cleanup_colorpass();
+        m_shader.reset();
+        m_preview_shader.reset();
+        m_preview_build.reset();
+        m_render_pass.reset();
+
+        save_user_settings();
+
+        // Stop the thread pool here rather than in its static destructor: that destructor's ordering against
+        // other statics (e.g. spdlog's logger registry, which worker threads touch) is unspecified, so a
+        // shutting-down worker could race the destruction of globals it depends on. try_singleton() is a
+        // no-op if the pool was never used.
+        if (auto *pool = stp::ThreadPool::try_singleton())
+            pool->stop();
+    };
+}
+
+json HDRViewApp::user_settings() const
+{
+    json j;
+    j["recent files"]            = m_image_loader.recent_files();
+    j["background mode"]         = m_bg_mode;
+    j["background color"]        = m_bg_color.xyz();
+    j["draw data window"]        = m_draw_data_window;
+    j["draw display window"]     = m_draw_display_window;
+    j["auto fit data window"]    = m_auto_fit_data;
+    j["auto fit display window"] = m_auto_fit_display;
+    j["auto fit selection"]      = m_auto_fit_selection;
+    j["draw pixel info"]         = m_draw_pixel_info;
+    j["draw pixel grid"]         = m_draw_grid;
+    j["exposure"]                = m_exposure;
+    j["gamma"]                   = m_gamma;
+    j["tonemap"]                 = m_tonemap;
+    j["clamp to LDR"]            = m_clamp_to_LDR;
+    j["highlight rolloff"]       = m_rolloff_settings.to_json();
+    j["dither"]                  = m_dither;
+    j["verbosity"]               = ImGui::LogVerbosity();
+    j["file list mode"]          = m_file_list_mode;
+    j["short names"]             = m_short_names;
+    j["left align names"]        = m_left_align_names;
+    j["clip warnings"]           = m_clip_warnings;
+    j["show FPS"]                = m_show_FPS;
+    j["clip range"]              = m_clip_range;
+    j["histogram height"]        = m_histogram_height;
+    j["chromaticity diagram"]    = chromaticity_overlays().to_json();
+    j["status pixel target"]     = m_status_pixel_target;
+    j["histogram x scale"]       = m_x_scale;
+    j["histogram y scale"]       = m_y_scale;
+    j["show developer menu"]     = m_show_developer_menu;
+    j["playback speed"]          = m_playback_speed;
+    j["colormap index"]          = m_colormap_index;
+    m_toolbox.save(j);
+
+    m_theme.save(j, m_params.dpiAwareParams.dpiWindowSizeFactor);
+    return j;
+}
+
+void HDRViewApp::apply_user_settings(const json &j)
+{
+    m_toolbox.load(j);
+
+    m_image_loader.set_recent_files(j.value<vector<string>>("recent files", m_image_loader.recent_files()));
+    m_bg_mode        = clamp(j.value<int>("background mode", m_bg_mode), 0, BackgroundMode_COUNT - 1);
+    m_bg_color.xyz() = j.value<float3>("background color", m_bg_color.xyz());
+
+    m_draw_data_window    = j.value<bool>("draw data window", m_draw_data_window);
+    m_draw_display_window = j.value<bool>("draw display window", m_draw_display_window);
+    m_auto_fit_data       = j.value<bool>("auto fit data window", m_auto_fit_data);
+    m_auto_fit_display    = j.value<bool>("auto fit display window", m_auto_fit_display);
+    m_auto_fit_selection  = j.value<bool>("auto fit selection", m_auto_fit_selection);
+    m_draw_pixel_info     = j.value<bool>("draw pixel info", m_draw_pixel_info);
+    m_draw_grid           = j.value<bool>("draw pixel grid", m_draw_grid);
+    m_left_align_names    = j.value<bool>("left align names", m_left_align_names);
+    m_exposure_live = m_exposure = j.value<float>("exposure", m_exposure);
+    m_gamma_live = m_gamma = std::max(MIN_GAMMA, j.value<float>("gamma", m_gamma));
+    m_tonemap              = (Tonemap_)clamp<int>(j.value<Tonemap_>("tonemap", m_tonemap), 0, Tonemap_COUNT - 1);
+    m_clamp_to_LDR         = j.value<bool>("clamp to LDR", m_clamp_to_LDR);
+    m_rolloff_settings.from_json(j.value<json>("highlight rolloff", json::object()));
+    m_dither         = j.value<bool>("dither", m_dither);
+    m_file_list_mode = clamp<int>(j.value<int>("file list mode", m_file_list_mode), 0, 2);
+    m_short_names    = j.value<bool>("short names", m_short_names);
+    // "draw clip warnings" is the older key, a single toggle covering both ends; fall back to it
+    // so settings written by an earlier version still take effect
+    if (j.contains("draw clip warnings"))
+        m_clip_warnings = bool2{j.value<bool>("draw clip warnings", false)};
+    m_clip_warnings    = j.value<bool2>("clip warnings", m_clip_warnings);
+    m_show_FPS         = j.value<bool>("show FPS", m_show_FPS);
+    m_clip_range       = j.value<float2>("clip range", m_clip_range);
+    m_histogram_height = j.value<float>("histogram height", m_histogram_height);
+    chromaticity_overlays().from_json(j.value<json>("chromaticity diagram", json::object()));
+    // Clamped: it indexes pixel_color_widget()'s current/reference/composite choices, and the
+    // settings file is ordinary user-editable text.
+    m_status_pixel_target = clamp<int>(j.value<int>("status pixel target", m_status_pixel_target), 0, 2);
+    m_x_scale             = clamp<int>(j.value<int>("histogram x scale", m_x_scale), 0, AxisScale_COUNT - 1);
+    m_y_scale             = clamp<int>(j.value<int>("histogram y scale", m_y_scale), 0, AxisScale_COUNT - 1);
+    m_playback_speed      = j.value<float>("playback speed", m_playback_speed);
+    m_colormap_index = clamp<int>(j.value<int>("colormap index", m_colormap_index), 0, (int)std::size(m_colormaps) - 1);
+    m_show_developer_menu    = j.value<bool>("show developer menu", m_show_developer_menu);
+    ImGui::SetLogVerbosity(spdlog::level::level_enum(
+        clamp<int>(j.value<int>("verbosity", ImGui::LogVerbosity()), 0, spdlog::level::n_levels - 1)));
+}
+
+void HDRViewApp::save_user_settings() const
+{
+    spdlog::info("Saving user settings to '{}'", IniSettingsLocation(m_params).value_or("(disabled)"));
+    SaveUserPref("UserSettings", user_settings().dump(4));
+}
+
+void HDRViewApp::setup_imgui_style_callbacks()
+{
     // Change style
     m_params.callbacks.SetupImGuiStyle = [this]()
     {
@@ -406,12 +678,75 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
         // io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
         io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     };
+}
 
+void HDRViewApp::wake_event_loop()
+{
+    // glfwPostEmptyEvent() is the one GLFW entry point documented as callable from any thread, which is what
+    // makes this usable from the IPC receive thread. The web build has no GLFW here, and its frame loop is
+    // driven by the browser rather than by events.
+#if defined(HELLOIMGUI_USE_GLFW3)
+    // Nothing to wake before the window exists, and calling into GLFW that early is an error.
+    if (m_params.backendPointers.glfwWindow)
+        glfwPostEmptyEvent();
+#endif
+}
+
+void HDRViewApp::post_to_main_thread(std::function<void()> f)
+{
+    if (!f)
+        return;
+
+    std::lock_guard lock{m_main_thread_mutex};
+    m_main_thread_queue.push_back(std::move(f));
+}
+
+void HDRViewApp::drain_main_thread_queue()
+{
+    // Swap the queue out under the lock and run the callables without it: they reach back into the app, and
+    // work they post belongs to the next frame.
+    std::vector<std::function<void()>> todo;
+    {
+        std::lock_guard lock{m_main_thread_mutex};
+        todo.swap(m_main_thread_queue);
+    }
+
+    for (auto &f : todo)
+    {
+        try
+        {
+            f();
+        }
+        catch (const std::exception &e)
+        {
+            // one bad task must not take the frame down with it
+            spdlog::error("Exception while running main-thread task: {}", e.what());
+        }
+    }
+}
+
+void HDRViewApp::setup_frame_callbacks()
+{
     m_params.callbacks.ShowGui = [this]()
     {
+        drain_main_thread_queue();
+        drain_running_filter();
+        if (watch_clipboard())
+            m_clipboard = nullptr;
+
+#if HDRVIEW_ENABLE_IPC
+        // See m_ipc_listen_requested: the toggle's Action needs a bool, but the socket is the truth.
+        m_ipc_listen_requested = m_ipc_server.is_listening();
+#endif
+
         process_shortcuts();
 
-        for (auto &[key, value] : m_dialogs) value->draw(value->open);
+        for (auto &d : m_dialogs) d->draw(d->open);
+
+        // a tool's icon is that of its selected variant, as the annotate tool's is the shape it draws
+        for (const auto &tool : m_toolbox.tools) action(tool->info().name).icon = tool->info().icon;
+        ToolContext ctx = tool_context();
+        annotate_tool(m_toolbox).frame(ctx);
 
         // recompute toolbar height in case the font size was changed
         // this is require because HelloImGui decided to specify toolbar sizes in Ems, but we want the padding and size
@@ -429,6 +764,15 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
         m_image_loader.get_loaded_images(
             [this](ImagePtr new_image, ImagePtr to_replace, bool should_select)
             {
+                // A replacement whose target has gone was a reload of an image closed while it was still
+                // loading; appending it would put back the image that was just closed.
+                const int idx = to_replace ? image_index(to_replace) : -1;
+                if (to_replace && !is_valid(idx))
+                {
+                    spdlog::debug("Discarding reload of '{}': it was closed while loading.", new_image->filename);
+                    return;
+                }
+
 #if !defined(__EMSCRIPTEN__)
                 std::error_code ec;
                 auto            path = fs::weakly_canonical(new_image->filename, ec);
@@ -438,59 +782,142 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                 m_active_directories.insert(path.parent_path());
 #endif
 
-                int idx = (to_replace) ? image_index(to_replace) : -1;
                 if (is_valid(idx))
-                    m_images[idx] = new_image;
+                {
+                    // The reloaded file is the same picture, so the user's markup over it still applies.
+                    new_image->annotations = to_replace->annotations;
+                    m_images[idx]          = new_image;
+                }
                 else
                     m_images.push_back(new_image);
 
                 if (should_select)
                     m_current = is_valid(idx) ? idx : int(m_images.size() - 1);
+
+                resolve_loading_session_image(new_image);
+
                 update_visibility(); // this also calls set_image_textures();
                 m_request_sort = true;
             });
 
-        // Apply the armed browser comparison after its images have been added to the view.
-        process_pending_difference_compare();
+        if (m_loading_session && m_image_loader.num_pending_images() == 0)
+            finish_loading_session();
 
+        m_toolbox.draw_palette(
+            m_viewport_min, m_viewport_size,
+            [this](MouseMode m) { ImGui::IconButton(action(mouse_mode_action_name(m))); },
+            [this](float4 v) { return tonemap_value(v); });
         draw_tweak_window();
         draw_developer_windows();
     };
-    m_params.callbacks.CustomBackground        = [this]() { draw_background(); };
-    m_params.callbacks.AnyBackendEventCallback = [this](void *event) { return process_event(event); };
+    m_params.callbacks.CustomBackground = [this]() { draw_background(); };
+    m_params.callbacks.BeforeSwap       = [this]() { end_colorpass_frame(); };
+}
 
-    m_dialogs["About"] = make_unique<PopupDialog>([this](bool &open) { draw_about_dialog(open); }, in_files.empty());
-    m_dialogs["Command palette..."] = make_unique<PopupDialog>([this](bool &open) { draw_command_palette(open); });
-    m_dialogs["Save as..."]         = make_unique<PopupDialog>([this](bool &open) { draw_save_as_dialog(open); });
-    m_dialogs["Image loading options..."] =
-        make_unique<PopupDialog>([this](bool &open) { draw_open_options_dialog(open); });
-    m_dialogs["Create dither image..."] = make_unique<PopupDialog>(
+auto HDRViewApp::dialog(const string &title) -> PopupDialog &
+{
+    for (auto &d : m_dialogs)
+        if (d->title == title)
+            return *d;
+    spdlog::critical("Unknown dialog: '{}'", title);
+    exit(EXIT_FAILURE);
+}
+
+void HDRViewApp::setup_dialogs(const vector<string> &in_files)
+{
+    m_dialogs.push_back(
+        make_unique<PopupDialog>("About", [this](bool &open) { draw_about_dialog(open); }, in_files.empty()));
+    m_dialogs.push_back(
+        make_unique<PopupDialog>("Command palette...", [this](bool &open) { draw_command_palette(open); }));
+    m_dialogs.push_back(
+        make_unique<PopupDialog>("Save as...", [this](bool &open) { draw_save_dialog(open, SaveMode_Data); }));
+    m_dialogs.push_back(make_unique<PopupDialog>("Export rendition...",
+                                                 [this](bool &open) { draw_save_dialog(open, SaveMode_Rendition); }));
+    m_dialogs.push_back(
+        make_unique<PopupDialog>("Image loading options...", [](bool &open) { draw_load_image_options_dialog(open); }));
+    m_dialogs.push_back(
+        make_unique<PopupDialog>("Replace session?", [this](bool &open) { draw_confirm_load_session_dialog(open); }));
+    m_dialogs.push_back(make_unique<PopupDialog>("Discard unsaved changes?",
+                                                 [this](bool &open) { draw_confirm_discard_dialog(open); }));
+    // Taken before PostInit loads the saved settings, so these are the defaults a reset returns to; only the
+    // verbosity is set by then, from the command line.
+    json defaults         = user_settings();
+    defaults["verbosity"] = ImGui::DefaultLogVerbosity;
+    m_dialogs.push_back(make_unique<PopupDialog>(
+        "Reset settings",
+        [this, defaults, default_status_bar = m_params.imGuiWindowParams.showStatusBar,
+         preferences = true, theme = true, layout = true, recent = false](bool &open) mutable
+        {
+            if (!ImGui::BeginModalDialog("Reset settings", open, ImGui::DialogPosition::Center))
+                return;
+
+            ImGui::TextUnformatted("Return these settings to their defaults:");
+            ImGui::Checkbox("Viewing preferences", &preferences);
+            ImGui::Tooltip(
+                "Exposure, tonemapping, overlays, the background, each window's options, and the log's verbosity.");
+            ImGui::Checkbox("Theme", &theme);
+            ImGui::Checkbox("Window layout", &layout);
+            ImGui::Tooltip("The docked windows, the status bar, and the tool palette.");
+            ImGui::Checkbox("Recently opened files", &recent);
+            ImGui::Spacing();
+
+            auto result = ImGui::DialogButtons("Reset", "Cancel", true, preferences || theme || layout || recent);
+            if (result == ImGui::DialogResult::Confirm)
+            {
+                json j = user_settings();
+                for (const auto &[key, value] : defaults.items())
+                {
+                    const bool in_layout = key.find("tool palette") != string::npos;
+                    if (key == "recent files" ? recent : in_layout ? layout : preferences)
+                        j[key] = value;
+                }
+                apply_user_settings(j);
+
+                if (theme)
+                    m_theme.set(Theme::DARK_THEME);
+                if (layout)
+                {
+                    m_params.dockingParams.layoutReset       = true;
+                    m_params.imGuiWindowParams.showStatusBar = default_status_bar;
+                }
+            }
+            if (result != ImGui::DialogResult::None)
+                ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }));
+    // Every command that has one, so a dialog cannot be forgotten when a command is added, and all of
+    // them wear the same shell, subject selector and footer; see draw_edit_command_dialog().
+    for (auto &cmd : m_edit_commands)
+        if (cmd->info().has_dialog || cmd->info().may_ask)
+        {
+            EditCommand *c = cmd.get();
+            m_dialogs.push_back(make_unique<PopupDialog>(c->info().names.front(), [this, c](bool &open)
+                                                         { draw_edit_command_dialog(*c, open); }));
+        }
+
+    m_dialogs.push_back(
+        make_unique<PopupDialog>("Applying filter...", [this](bool &open) { draw_filter_progress_dialog(open); }));
+    m_dialogs.push_back(
+        make_unique<PopupDialog>("Loading session...", [this](bool &open) { draw_loading_session_dialog(open); }));
+    m_dialogs.push_back(make_unique<PopupDialog>(
+        "Create dither image...",
         [this](bool &open)
         {
-            if (open)
-                ImGui::OpenPopup("Create dither image...");
-
             static int2  size = {256, 256};
             static bool  tent = false;
             static Box1f range{0.0f, 1.0f};
             ImGui::SetNextWindowSize(ImVec2(350, 0), ImGuiCond_FirstUseEver);
-            if (ImGui::BeginPopupModal("Create dither image...", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+            if (ImGui::BeginModalDialog("Create dither image...", open, ImGui::DialogPosition::Center))
             {
-                open = false;
                 ImGui::InputInt2("Size", &size.x);
                 ImGui::Checkbox("Tent dither", &tent);
                 ImGui::DragFloatRange2("Value range", &range.min.x, &range.max.x, 0.01f, -FLT_MAX, FLT_MAX, "min: %.3f",
                                        "max: %.3f");
 
-                if (ImGui::Button("Cancel", EmToVec2(6.f, 0.f)) ||
-                    (!ImGui::GetIO().NavVisible &&
-                     (ImGui::Shortcut(ImGuiKey_Escape) || ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Period))))
+                auto result = ImGui::DialogButtons("Create");
+                if (result == ImGui::DialogResult::Cancel)
                     ImGui::CloseCurrentPopup();
-
-                ImGui::SameLine();
-
-                if (ImGui::Button("Create", EmToVec2(6.f, 0.f)) ||
-                    (!ImGui::GetIO().NavVisible && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Enter)))
+                else if (result == ImGui::DialogResult::Confirm)
                 {
                     auto img = std::make_shared<Image>(size, 1);
 
@@ -523,22 +950,19 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                 }
                 ImGui::EndPopup();
             }
-        });
-    m_dialogs["Create gradient image..."] = make_unique<PopupDialog>(
+        }));
+    m_dialogs.push_back(make_unique<PopupDialog>(
+        "Create gradient image...",
         [this](bool &open)
         {
-            if (open)
-                ImGui::OpenPopup("Create gradient image...");
-
             static int2   res    = {256, 256};
             static float  dither = 1.f;
             static int    levels = 1;
             static float4 c00{0.f, 0.f, 1.f, 1.f}, c10{1.f, 0.f, 0.f, 1.f}, c11{1.f, 1.f, 0.f, 1.f},
                 c01{0.f, 1.f, 0.f, 1.f};
             ImGui::SetNextWindowSize(ImVec2(350, 0), ImGuiCond_FirstUseEver);
-            if (ImGui::BeginPopupModal("Create gradient image...", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+            if (ImGui::BeginModalDialog("Create gradient image...", open, ImGui::DialogPosition::Center))
             {
-                open = false;
                 ImGui::InputInt2("Resolution", &res.x);
                 static int channel_mode = 1; // Default to RGB
                 static int num_channels = 3;
@@ -569,15 +993,10 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                 ImGui::Separator();
                 ImGui::Spacing();
 
-                if (ImGui::Button("Cancel", EmToVec2(6.f, 0.f)) ||
-                    (!ImGui::GetIO().NavVisible &&
-                     (ImGui::Shortcut(ImGuiKey_Escape) || ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Period))))
+                auto result = ImGui::DialogButtons("Create");
+                if (result == ImGui::DialogResult::Cancel)
                     ImGui::CloseCurrentPopup();
-
-                ImGui::SameLine();
-
-                if (ImGui::Button("Create", EmToVec2(6.f, 0.f)) ||
-                    (!ImGui::GetIO().NavVisible && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Enter)))
+                else if (result == ImGui::DialogResult::Confirm)
                 {
                     auto img = std::make_shared<Image>(res, num_channels);
 
@@ -630,34 +1049,61 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                 }
                 ImGui::EndPopup();
             }
-        });
+        }));
+}
 
+void HDRViewApp::setup_actions(ImGuiKey modKey, const vector<DockableWindowExtraInfo> &window_info)
+{
     //
     // Actions and command palette
     //
     {
         const auto always_enabled = []() { return true; };
         const auto if_img         = [this]() { return current_image() != nullptr; };
+
+        // The emscripten GLFW port calls preventDefault() on every key it receives except cut/copy/paste, so
+        // on the web HDRView's chords reach it -- but only the ones the browser delivers at all. Ctrl/Cmd+Q,
+        // +W and +Shift+W never reach the page, so leaving them bound would advertise a shortcut that quits
+        // the browser or closes the tab.
+#if defined(__EMSCRIPTEN__)
+        constexpr bool k_browser_reserved = true;
+#else
+        constexpr bool k_browser_reserved = false;
+#endif
         using ImGui::Action;
-        auto add = [this](const Action &a) { m_actions[a.names[0]] = a; };
+        auto add = [this](const Action &a)
+        {
+            // Actions are keyed by their primary name, so registering one twice silently replaces the first.
+            if (m_actions.count(a.names[0]))
+                spdlog::error("Action '{}' is registered more than once; the earlier one is unreachable.", a.names[0]);
+            m_actions[a.names[0]] = a;
+        };
         add(Action{{"Open image..."}, ICON_MY_OPEN_IMAGE, ImGuiMod_Ctrl | ImGuiKey_O, 0, [this]() { open_image(); }});
 
-        add(Action{{"Create gradient image..."},
-                   ICON_MY_DITHER,
+        // Paste does the same when no image is open
+        add(Action{{"From clipboard", "New image from clipboard", "Create image from clipboard", "Paste as new image"},
+                   ICON_MY_PASTE,
                    ImGuiKey_None,
                    0,
-                   [this]() { m_dialogs["Create gradient image..."]->open = true; }});
-        add(Action{{"Create dither image..."},
-                   ICON_MY_DITHER,
+                   [this]() { open_clipboard_image(); },
+                   [this]() { return can_open_clipboard_image(); }});
+        add(Action{{"Copy as SDR", "Copy as 8-bit", "Copy rendition"},
+                   ICON_MY_COPY,
                    ImGuiKey_None,
                    0,
-                   [this]() { m_dialogs["Create dither image..."]->open = true; }});
+                   [this]() { copy_rendition_to_clipboard(); },
+                   [this]() { return current_image() != nullptr; }});
 
-        add(Action{{"Image loading options..."},
-                   ICON_MY_SETTINGS_WINDOW,
-                   ImGuiKey_None,
-                   0,
-                   [this]() { m_dialogs["Image loading options..."]->open = true; }});
+        add(Action{{"Create gradient image..."}, ICON_MY_DITHER, ImGuiKey_None, 0, [this]() {
+                       dialog("Create gradient image...").open = true;
+                   }});
+        add(Action{{"Create dither image..."}, ICON_MY_DITHER, ImGuiKey_None, 0, [this]() {
+                       dialog("Create dither image...").open = true;
+                   }});
+
+        add(Action{{"Image loading options..."}, ICON_MY_SETTINGS_WINDOW, ImGuiKey_None, 0, [this]() {
+                       dialog("Image loading options...").open = true;
+                   }});
 
 #if !defined(__EMSCRIPTEN__)
         add(Action{{"Open folder..."}, ICON_MY_OPEN_FOLDER, ImGuiKey_None, 0, [this]() { open_folder(); }});
@@ -696,6 +1142,8 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                    },
                    always_enabled,
                    true});
+        add(Action{
+            {"Load session bundle..."}, ICON_MY_OPEN_IMAGE, ImGuiKey_None, 0, [this]() { open_session_bundle(); }});
 #endif
 
         add(Action{{"Show help"},
@@ -705,8 +1153,16 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                    []() {},
                    always_enabled,
                    false,
-                   &m_dialogs["About"]->open});
-        add(Action{{"Quit"}, ICON_MY_QUIT, ImGuiMod_Ctrl | ImGuiKey_Q, 0, [this]() { m_params.appShallExit = true; }});
+                   &dialog("About").open});
+        add(Action{{"Quit"},
+                   ICON_MY_QUIT,
+                   k_browser_reserved ? ImGuiKey_None : (ImGuiMod_Ctrl | ImGuiKey_Q),
+                   0,
+                   [this]()
+                   {
+                       if (m_params.callbacks.ConfirmExit())
+                           m_params.appShallExit = true;
+                   }});
 
         add(Action{{"Command palette..."},
                    ICON_MY_COMMAND_PALETTE,
@@ -715,7 +1171,7 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                    []() {},
                    always_enabled,
                    false,
-                   &m_dialogs["Command palette..."]->open});
+                   &dialog("Command palette...").open});
 
         static bool toolbar_on =
             m_params.callbacks.edgesToolbars.find(EdgeToolbarType::Top) != m_params.callbacks.edgesToolbars.end();
@@ -734,6 +1190,8 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                    always_enabled,
                    false,
                    &toolbar_on});
+        add(Action{
+            {"Show tool palette"}, ICON_MY_TOOLBAR, 0, 0, []() {}, always_enabled, false, &m_toolbox.palette.shown});
         add(Action{{"Show menu bar"},
                    ICON_MY_HIDE_ALL_WINDOWS,
                    0,
@@ -799,12 +1257,13 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                        m_params.imGuiWindowParams.showStatusBar = true;
                        m_params.callbacks.AddEdgeToolbar(
                            EdgeToolbarType::Top, [this]() { draw_top_toolbar(); }, m_top_toolbar_options);
-                       toolbar_on = true;
+                       toolbar_on              = true;
+                       m_toolbox.palette.shown = true;
                    },
                    [this, any_window_hidden]()
                    {
                        return any_window_hidden() || !m_params.imGuiWindowParams.showMenuBar ||
-                              !m_params.imGuiWindowParams.showStatusBar || !toolbar_on;
+                              !m_params.imGuiWindowParams.showStatusBar || !toolbar_on || !m_toolbox.palette.shown;
                    }});
 
         add(Action{{"Hide entire GUI"},
@@ -819,12 +1278,13 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                        m_params.imGuiWindowParams.showMenuBar   = false;
                        m_params.imGuiWindowParams.showStatusBar = false;
                        m_params.callbacks.edgesToolbars.erase(EdgeToolbarType::Top);
-                       toolbar_on = false;
+                       toolbar_on              = false;
+                       m_toolbox.palette.shown = false;
                    },
                    [this, any_window_hidden]()
                    {
                        return !any_window_hidden() || m_params.imGuiWindowParams.showMenuBar ||
-                              m_params.imGuiWindowParams.showStatusBar || toolbar_on;
+                              m_params.imGuiWindowParams.showStatusBar || toolbar_on || m_toolbox.palette.shown;
                    }});
 
         add(Action{{"Restore default layout"},
@@ -833,6 +1293,12 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                    0,
                    [this]() { m_params.dockingParams.layoutReset = true; },
                    [this]() { return !m_params.dockingParams.dockableWindows.empty(); }});
+
+        add(Action{{"Reset settings..."},
+                   ICON_MY_RESET_SETTINGS,
+                   ImGuiKey_None,
+                   0,
+                   [this]() { dialog("Reset settings").open = true; }});
 
         add(Action{{"Show developer menu"},
                    ICON_MY_DEVELOPER_WINDOW,
@@ -864,7 +1330,11 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                    ICON_MY_DEVELOPER_WINDOW,
                    0,
                    0,
-                   [this]() { show_in_file_manager(IniSettingsLocation(m_params).c_str()); },
+                   [this]()
+                   {
+                       if (auto loc = IniSettingsLocation(m_params))
+                           show_in_file_manager(loc->c_str());
+                   },
                    always_enabled,
                    false});
 
@@ -881,11 +1351,9 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                        &w.isVisible});
         }
 
-        add(Action{{"Decrease exposure"},
-                   ICON_MY_DECREASE_EXPOSURE,
-                   ImGuiKey_E,
-                   ImGuiInputFlags_Repeat,
-                   [this]() { m_exposure_live = m_exposure -= 0.25f; }});
+        add(Action{{"Decrease exposure"}, ICON_MY_DECREASE_EXPOSURE, ImGuiKey_E, ImGuiInputFlags_Repeat, [this]() {
+                       m_exposure_live = m_exposure -= 0.25f;
+                   }});
         add(Action{{"Increase exposure"},
                    ICON_MY_INCREASE_EXPOSURE,
                    ImGuiMod_Shift | ImGuiKey_E,
@@ -908,24 +1376,47 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                    "Reset the exposure and blackpoint offset to 0."});
         add(Action{
             {"Reverse colormap"}, ICON_MY_INVERT_COLORMAP, 0, 0, []() {}, always_enabled, false, &m_reverse_colormap});
-        if (m_params.rendererBackendOptions.requestFloatBuffer)
-            add(Action{{"Clamp to LDR"},
-                       ICON_MY_CLAMP_TO_LDR,
-                       ImGuiMod_Ctrl | ImGuiKey_L,
-                       0,
-                       []() {},
-                       always_enabled,
-                       false,
-                       &m_clamp_to_LDR});
+        // Registered unconditionally: there is no window yet to ask about HDR, and the answer changes as the
+        // window moves between monitors. The enabled predicate consults supports_hdr() live instead.
+        add(Action{{"Clamp to LDR"},
+                   ICON_MY_CLAMP_TO_LDR,
+                   ImGuiMod_Ctrl | ImGuiKey_L,
+                   0,
+                   []() {},
+                   [this]() { return supports_hdr(); },
+                   false,
+                   &m_clamp_to_LDR});
+        add(Action{{"Roll off highlights", "Highlight rolloff", "Fit highlights to display"},
+                   ICON_MY_BRIGHTNESS_CONTRAST,
+                   0,
+                   0,
+                   // turning the rolloff on turns the clip off, which would otherwise hide it
+                   [this]()
+                   {
+                       if (m_rolloff_settings.enabled)
+                           m_clamp_to_LDR = false;
+                   },
+                   [this]() { return m_tonemap == Tonemap_Gamma; },
+                   false,
+                   &m_rolloff_settings.enabled,
+                   "Compress highlights to fit the display instead of clipping them."});
         add(Action{{"Dither"}, ICON_MY_DITHER, 0, 0, []() {}, always_enabled, false, &m_dither});
-        add(Action{{"Clip warnings", "Zebra stripes"},
+        add(Action{{"Shadow clipping", "Zebra stripes: shadows"},
                    ICON_MY_ZEBRA_STRIPES,
                    0,
                    0,
                    []() {},
                    always_enabled,
                    false,
-                   &m_draw_clip_warnings});
+                   &m_clip_warnings.x});
+        add(Action{{"Highlight clipping", "Zebra stripes: highlights"},
+                   ICON_MY_ZEBRA_STRIPES,
+                   0,
+                   0,
+                   []() {},
+                   always_enabled,
+                   false,
+                   &m_clip_warnings.y});
 
         add(Action{{"Draw pixel grid"},
                    ICON_MY_SHOW_GRID,
@@ -943,6 +1434,14 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                    always_enabled,
                    false,
                    &m_draw_pixel_info});
+        add(Action{{"Draw annotations"},
+                   ICON_MY_ANNOTATE,
+                   ImGuiKey_None,
+                   0,
+                   []() {},
+                   always_enabled,
+                   false,
+                   &m_draw_annotations});
 
         add(Action{{"Draw data window"},
                    ICON_MY_DATA_WINDOW,
@@ -996,56 +1495,61 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                    },
                    always_enabled});
 
-        static bool s_mouse_mode_enabled[MouseMode_COUNT] = {true, false, false};
+        // The tools are a radio group: each callback routes through Toolbox::select(), which clears the other
+        // tools' selected flags.
+        for (int i = 0; i < MouseMode_COUNT; ++i)
+        {
+            const Tool::Info &info = m_toolbox[i].info();
+            add(Action{{info.name},
+                       info.icon,
+                       info.chord,
+                       0,
+                       [this, i]()
+                       {
+                           if (m_toolbox.mode == i)
+                           {
+                               m_toolbox[i].next_variant();
+                               action(m_toolbox[i].info().name).icon = m_toolbox[i].info().icon;
+                           }
+                           // also for the selected tool, whose button has just toggled its selected flag off
+                           m_toolbox.select(i);
+                       },
+                       always_enabled,
+                       false,
+                       &m_toolbox.selected[i],
+                       info.tooltip});
+        }
 
-        add(Action{{"Pan and zoom"},
-                   ICON_MY_PAN_ZOOM_TOOL,
-                   ImGuiKey_P,
-                   0,
-                   [this]()
-                   {
-                       for (int i = 0; i < MouseMode_COUNT; ++i) s_mouse_mode_enabled[i] = false;
-                       m_mouse_mode                            = MouseMode_PanZoom;
-                       s_mouse_mode_enabled[MouseMode_PanZoom] = true;
-                   },
-                   always_enabled,
-                   false,
-                   &s_mouse_mode_enabled[MouseMode_PanZoom]});
-        add(Action{{"Rectangular select"},
-                   ICON_MY_SELECT,
-                   ImGuiKey_M,
-                   0,
-                   [this]()
-                   {
-                       for (int i = 0; i < MouseMode_COUNT; ++i) s_mouse_mode_enabled[i] = false;
-                       m_mouse_mode                                         = MouseMode_RectangularSelection;
-                       s_mouse_mode_enabled[MouseMode_RectangularSelection] = true;
-                   },
-                   always_enabled,
-                   false,
-                   &s_mouse_mode_enabled[MouseMode_RectangularSelection]});
-        add(Action{{"Pixel/color inspector"},
-                   ICON_MY_WATCHED_PIXEL,
-                   ImGuiKey_I,
-                   0,
-                   [this]()
-                   {
-                       for (int i = 0; i < MouseMode_COUNT; ++i) s_mouse_mode_enabled[i] = false;
-                       m_mouse_mode                                   = MouseMode_ColorInspector;
-                       s_mouse_mode_enabled[MouseMode_ColorInspector] = true;
-                   },
-                   always_enabled,
-                   false,
-                   &s_mouse_mode_enabled[MouseMode_ColorInspector]});
+        add(Action{{"Swap foreground and background colors"}, ICON_MY_SWAP, ImGuiKey_X, 0,
+                   [this]() { m_toolbox.colors.swap(); }});
+
+        // each tool's commands, which the command palette lists only while they apply
+        for (const auto &tool : m_toolbox.tools)
+            for (const Tool::Command &c : tool->commands())
+                add(Action{{c.name},
+                           c.icon,
+                           ImGuiKey_None,
+                           0,
+                           [this, &c]()
+                           {
+                               ToolContext ctx = tool_context();
+                               c.run(ctx);
+                           },
+                           [this, &c]() { return c.applies(current_image()); }});
 
         // below actions are only available if there is an image
 
-#if !defined(__EMSCRIPTEN__)
         add(Action{{"Reload image"},
                    ICON_MY_RELOAD,
                    ImGuiMod_Ctrl | ImGuiKey_R,
                    0,
                    [this]() { reload_image(current_image()); },
+                   [this]() { return can_reload(current_image()); }});
+        add(Action{{"Duplicate image", "Make a copy"},
+                   ICON_MY_DUPLICATE,
+                   ImGuiMod_Alt | ImGuiMod_Shift | ImGuiKey_D,
+                   0,
+                   [this]() { duplicate_image(); },
                    if_img});
         add(Action{{"Reload all images"},
                    ICON_MY_RELOAD,
@@ -1055,7 +1559,12 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                    {
                        for (auto &i : m_images) reload_image(i);
                    },
-                   if_img});
+                   [this]() {
+                       return std::any_of(m_images.begin(), m_images.end(),
+                                          [this](const ImagePtr &i) { return can_reload(i); });
+                   }});
+
+#if !defined(__EMSCRIPTEN__)
         add(Action{{"Watch for changes"},
                    ICON_MY_WATCH_CHANGES,
                    ImGuiKey_None,
@@ -1066,14 +1575,28 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                    &m_watch_files_for_changes,
                    "Regularly monitor opened files and folders, loading new files, and reloading existing files when "
                    "changes are detected."});
+#if HDRVIEW_ENABLE_IPC
+        // The generic action-to-palette mapping flips p_selected and then calls this, so the callback acts
+        // on the flipped value and set_ipc_listening() settles it back if the port could not be bound.
+        add(Action{{"Listen for image updates"},
+                   ICON_MY_WATCH_CHANGES,
+                   ImGuiKey_None,
+                   0,
+                   [this]() { set_ipc_listening(m_ipc_listen_requested); },
+                   always_enabled,
+                   false,
+                   &m_ipc_listen_requested,
+                   "Accept images pushed in by a renderer while it works, so a render appears here tile by "
+                   "tile. Nothing outside this machine can connect."});
+#endif
         add(Action{{"Add watched folder..."},
                    ICON_MY_ADD_WATCHED_FOLDER,
                    ImGuiKey_None,
                    0,
                    [this]()
                    {
-                       if (m_image_loader.add_watched_directory(
-                               pfd::select_folder("Open images in folder", "").result(), true))
+                       if (const string folder = folder_path("Add watched folder", m_params.backendPointers.glfwWindow);
+                           !folder.empty() && m_image_loader.add_watched_directory(folder, true))
                            m_watch_files_for_changes = true;
                    },
                    always_enabled,
@@ -1087,8 +1610,30 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                    ICON_MY_SAVE_AS,
                    ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_S,
                    0,
-                   [this]() { m_dialogs["Save as..."]->open = true; },
+                   [this]() { dialog("Save as...").open = true; },
                    if_img});
+        add(Action{{"Export rendition...", "Save as displayed", "Export as displayed"},
+                   ICON_MY_SAVE_AS,
+                   ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_E,
+                   0,
+                   [this]() { dialog("Export rendition...").open = true; },
+                   if_img});
+
+#if !defined(__EMSCRIPTEN__)
+        add(Action{{"Save session..."}, ICON_MY_SAVE_AS, ImGuiKey_None, 0, [this]() { save_session(); }, if_img});
+        add(Action{{"Load session..."}, ICON_MY_OPEN_IMAGE, ImGuiKey_None, 0, [this]() { load_session(); }});
+        add(Action{{"Export session bundle..."},
+                   ICON_MY_SAVE_AS,
+                   ImGuiKey_None,
+                   0,
+                   [this]() { export_session_bundle(); },
+                   if_img,
+                   false,
+                   nullptr,
+                   "Exports the current session as a single self-contained .zip (manifest plus copies of "
+                   "every loaded image) that can be shared or opened on the web build, where a plain "
+                   ".hsess file's relative paths can't be resolved."});
+#endif
 
         add(Action{{"Normalize exposure"},
                    ICON_MY_NORMALIZE_EXPOSURE,
@@ -1099,7 +1644,7 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                        if (auto img = current_image())
                        {
                            float minimum = numeric_limits<float>::max();
-                           float maximum = numeric_limits<float>::min();
+                           float maximum = numeric_limits<float>::lowest();
                            auto &group   = img->groups[img->selected_group];
 
                            bool3 should_include[Channels_COUNT] = {
@@ -1115,11 +1660,20 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                            {
                                if (group.num_channels >= 3 && !should_include[m_channel][c])
                                    continue;
-                               minimum =
-                                   std::min(minimum, img->channels[group.channels[c]].get_stats()->summary.minimum);
-                               maximum =
-                                   std::max(maximum, img->channels[group.channels[c]].get_stats()->summary.maximum);
+                               // A summary's min/max already leave out NaNs, infinities and FLT_MAX-style
+                               // markers (see PixelStats::is_marker()); a channel with no measurements at
+                               // all still holds the infinities its summary starts at.
+                               const auto &s = img->channels[group.channels[c]].get_stats()->summary;
+                               if (!isfinite(s.minimum) || !isfinite(s.maximum))
+                                   continue;
+                               minimum = std::min(minimum, s.minimum);
+                               maximum = std::max(maximum, s.maximum);
                            }
+
+                           // Nothing measured, or every measurement the same value: dividing by that span
+                           // sends the exposure to infinity or NaN, from which no adjustment recovers.
+                           if (!(maximum > minimum))
+                               return;
 
                            float factor    = 1.0f / (maximum - minimum);
                            m_exposure_live = m_exposure = log2(factor);
@@ -1133,7 +1687,7 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
 
         add(Action{{"Play forward"},
                    ICON_MY_PLAY_FORWARD,
-                   ImGuiKey_Space,
+                   ImGuiKey_L,
                    0,
                    [this]
                    {
@@ -1146,7 +1700,7 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                    &m_play_forward});
         add(Action{{"Stop playback"},
                    ICON_MY_STOP,
-                   ImGuiKey_Space,
+                   ImGuiKey_K,
                    0,
                    [this]
                    {
@@ -1159,7 +1713,7 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                    &m_play_stopped});
         add(Action{{"Play backward"},
                    ICON_MY_PLAY_BACKWARD,
-                   ImGuiMod_Shift | ImGuiKey_Space,
+                   ImGuiKey_J,
                    0,
                    [this]
                    {
@@ -1262,16 +1816,59 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
 
         add(Action{{"Close"},
                    ICON_MY_CLOSE,
-                   ImGuiMod_Ctrl | ImGuiKey_W,
+                   k_browser_reserved ? ImGuiKey_None : (ImGuiMod_Ctrl | ImGuiKey_W),
                    ImGuiInputFlags_Repeat,
                    [this]() { close_image(); },
                    if_img});
         add(Action{{"Close all"},
                    ICON_MY_CLOSE_ALL,
-                   ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_W,
+                   k_browser_reserved ? ImGuiKey_None : (ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_W),
                    0,
                    [this]() { close_all_images(); },
                    if_img});
+
+        //
+        // Editing. Every one of these goes through modify_image(); see src/app-edit.cpp.
+        //
+        add(Action{{"Undo"},
+                   ICON_MY_UNDO,
+                   ImGuiMod_Ctrl | ImGuiKey_Z,
+                   ImGuiInputFlags_Repeat,
+                   [this]() { undo(); },
+                   [this]() { return can_step_history(current_image(), false); }});
+        add(Action{{"Redo"},
+                   ICON_MY_REDO,
+                   ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z,
+                   ImGuiInputFlags_Repeat,
+                   [this]() { redo(); },
+                   [this]() { return can_step_history(current_image(), true); }});
+
+        // Every edit, from the one list that owns them. What each is called, what it looks like and what
+        // it does are the command's own business; all that is registered here is the way in.
+        for (auto &cmd : m_edit_commands)
+        {
+            EditCommand *c    = cmd.get();
+            const auto  &info = c->info();
+            add(Action{info.names, info.icon, info.chord, ImGuiInputFlags_None,
+                       [this, c]() { invoke_edit_command(*c); }, [this, c]() { return edit_command_enabled(*c); }});
+        }
+
+        add(Action{{"Select all", "Select the entire image"},
+                   ICON_MY_SELECT_ALL,
+                   ImGuiMod_Ctrl | ImGuiKey_A,
+                   0,
+                   [this]()
+                   {
+                       if (auto img = current_image())
+                           set_selection(img->data_window);
+                   },
+                   if_img});
+        add(Action{{"Deselect", "Clear the selection"},
+                   ICON_MY_DESELECT,
+                   ImGuiMod_Ctrl | ImGuiKey_D,
+                   0,
+                   [this]() { set_selection(Box2i{}); },
+                   [this]() { return m_roi.has_volume(); }});
 
         add(Action{{"Go to next image"},
                    ICON_MY_BLANK,
@@ -1464,10 +2061,55 @@ HDRViewApp::HDRViewApp(optional<float> force_exposure, optional<float> force_gam
                    [if_img, this]() { return if_img() && m_roi.has_volume(); },
                    false,
                    &m_auto_fit_selection});
-        add(Action{{"Flip horizontally"}, ICON_MY_FLIP_HORIZ, ImGuiKey_H, 0, []() {}, if_img, false, &m_flip.x});
-        add(Action{{"Flip vertically"}, ICON_MY_FLIP_VERT, ImGuiKey_V, 0, []() {}, if_img, false, &m_flip.y});
+        // the view's, which leaves the image as it is; the Edit menu's Flip image commands mirror the pixels
+        add(Action{{"Mirror view horizontally", "Flip view horizontally"},
+                   ICON_MY_MIRROR_VIEW_HORIZ,
+                   ImGuiKey_H,
+                   0,
+                   []() {},
+                   if_img,
+                   false,
+                   &m_flip.x});
+        add(Action{{"Mirror view vertically", "Flip view vertically"},
+                   ICON_MY_MIRROR_VIEW_VERT,
+                   ImGuiKey_V,
+                   0,
+                   []() {},
+                   if_img,
+                   false,
+                   &m_flip.y});
     }
+}
 
-    // load any passed-in images
-    load_images(in_files);
+void HDRViewApp::process_shortcuts()
+{
+    // spdlog::trace("Processing shortcuts (frame: {})", ImGui::GetFrameCount());
+
+    // Keyboard navigation (Tab, the arrows, Space) only while a modal dialog is open, when the shortcuts below stand
+    // down: elsewhere the arrows are the app's own, which navigation would take over in a focused panel. The
+    // dialogs this reads are the previous frame's, so navigation starts the frame after one opens.
+    auto &io = ImGui::GetIO();
+    if (ImGui::AnyModalDialogOpen())
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    else
+        io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;
+
+    for (auto &a : m_actions)
+        if (a.second.chord)
+            // Held off while something is taking typed characters, so a letter meant for a text field is not
+            // also read as a shortcut, and while a modal dialog is open, so its keys do not also act behind it.
+            // Not conditioned on keyboard navigation being idle: arriving from the command palette or a dialog
+            // leaves navigation showing.
+            if (a.second.enabled() && !ImGui::GetIO().WantTextInput && !ImGui::AnyModalDialogOpen() &&
+                ImGui::GlobalShortcut(a.second.chord, a.second.flags))
+            {
+                spdlog::trace("Processing shortcut for action '{}' (frame: {})", a.second.names[0],
+                              ImGui::GetFrameCount());
+                if (a.second.p_selected)
+                    *a.second.p_selected = !*a.second.p_selected;
+                a.second.callback();
+                break;
+            }
+
+    set_image_textures();
 }

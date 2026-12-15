@@ -12,21 +12,25 @@
 #include "image.h"
 #include "imgui_ext.h"
 #include "timer.h"
+#include <cmath>
 #include <fstream>
 #include <hello_imgui/dpi_aware.h>
 #include <miniz.h>
-#include <sstream>
+#include <optional>
 
 #include "imageio/dds.h"
 #include "imageio/exr.h"
 #include "imageio/heif.h"
+#include "imageio/j2k.h"
 #include "imageio/jpg.h"
 #include "imageio/jxl.h"
 #include "imageio/pfm.h"
 #include "imageio/png.h"
+#include "imageio/psd.h"
 #include "imageio/qoi.h"
 #include "imageio/raw.h"
 #include "imageio/stb.h"
+#include "imageio/streams.h"
 #include "imageio/tiff.h"
 #include "imageio/uhdr.h"
 #include "imageio/webp.h"
@@ -108,6 +112,19 @@ static std::vector<LoaderEntry> default_loaders()
              return false;
          }},
 #endif
+#if HDRVIEW_ENABLE_J2K
+        {"openjpeg",
+         [](std::istream &is, std::string_view filename, const ImageLoadOptions &opts, std::vector<ImagePtr> &out)
+         {
+             if (is_j2k_image(is))
+             {
+                 spdlog::info("Loading '{}' using OpenJPEG loader...", filename);
+                 out = load_j2k_image(is, filename, opts);
+                 return true;
+             }
+             return false;
+         }},
+#endif
         {"dds",
          [](std::istream &is, std::string_view filename, const ImageLoadOptions &opts, std::vector<ImagePtr> &out)
          {
@@ -127,32 +144,6 @@ static std::vector<LoaderEntry> default_loaders()
              {
                  spdlog::info("Loading '{}' using libheif loader...", filename);
                  out = load_heif_image(is, filename, opts);
-                 return true;
-             }
-             return false;
-         }},
-#endif
-#if HDRVIEW_ENABLE_LIBRAW
-        {"libraw",
-         [](std::istream &is, std::string_view filename, const ImageLoadOptions &opts, std::vector<ImagePtr> &out)
-         {
-             if (is_raw_image(is))
-             {
-                 spdlog::info("Loading '{}' using libraw loader...", filename);
-                 out = load_raw_image(is, filename, opts);
-                 return true;
-             }
-             return false;
-         }},
-#endif
-#if HDRVIEW_ENABLE_LIBTIFF
-        {"libtiff",
-         [](std::istream &is, std::string_view filename, const ImageLoadOptions &opts, std::vector<ImagePtr> &out)
-         {
-             if (is_tiff_image(is))
-             {
-                 spdlog::info("Loading '{}' using libtiff loader...", filename);
-                 out = load_tiff_image(is, filename, opts);
                  return true;
              }
              return false;
@@ -184,6 +175,44 @@ static std::vector<LoaderEntry> default_loaders()
              return false;
          }},
 #endif
+#if HDRVIEW_ENABLE_LIBRAW
+        {"libraw",
+         [](std::istream &is, std::string_view filename, const ImageLoadOptions &opts, std::vector<ImagePtr> &out)
+         {
+             if (is_raw_image(is))
+             {
+                 spdlog::info("Loading '{}' using libraw loader...", filename);
+                 out = load_raw_image(is, filename, opts);
+                 return true;
+             }
+             return false;
+         }},
+#endif
+#if HDRVIEW_ENABLE_LIBTIFF
+        {"libtiff",
+         [](std::istream &is, std::string_view filename, const ImageLoadOptions &opts, std::vector<ImagePtr> &out)
+         {
+             if (is_tiff_image(is))
+             {
+                 spdlog::info("Loading '{}' using libtiff loader...", filename);
+                 out = load_tiff_image(is, filename, opts);
+                 return true;
+             }
+             return false;
+         }},
+#endif
+        // before stb_image, which reads every PSD but the 32-bit ones
+        {"psd",
+         [](std::istream &is, std::string_view filename, const ImageLoadOptions &opts, std::vector<ImagePtr> &out)
+         {
+             if (is_float_psd_image(is))
+             {
+                 spdlog::info("Loading '{}' using PSD loader...", filename);
+                 out = load_float_psd_image(is, filename, opts);
+                 return true;
+             }
+             return false;
+         }},
         {"stb",
          [](std::istream &is, std::string_view filename, const ImageLoadOptions &opts, std::vector<ImagePtr> &out)
          {
@@ -220,21 +249,20 @@ struct BackgroundImageLoader::PendingImages
     bool                    add_to_recent;         ///< Whether to add the loaded images to the recent files list
     bool                    should_select = false; ///< Whether to select the first loaded image
     ImagePtr                to_replace = nullptr;  ///< If not null, this image will be replaced with the loaded images
-    ImageLoaded             first_image_loaded;   ///< Called on the UI thread, with null on decode failure
-    bool                    discarded = false;
-    PendingImages(const string &f, const string_view buffer, const fs::path &path, ImageLoadOptions opts,
+    PendingImages(const string &f, std::optional<string_view> buffer, const fs::path &path, ImageLoadOptions opts,
                   bool recent = true, bool should_select = false, ImagePtr to_replace = nullptr) :
         filename(f), add_to_recent(recent), should_select(should_select), to_replace(to_replace)
     {
         computation = do_async(
-            // convert the buffer (if any) to a string so the async thread has its own copy,
-            // then load from the string or filename depending on whether the buffer is empty
-            [this, buffer_str = string(buffer), path, opts]()
+            // give the async thread its own copy of the buffer, if there is one; whether there is one is
+            // what decides between reading the bytes and reading the path
+            [this, buffer_str = buffer ? std::optional<string>{string(*buffer)} : std::nullopt, path, opts]()
             {
                 fs::file_time_type last_modified = fs::file_time_type::clock::now();
-                if (buffer_str.empty())
+                if (!buffer_str)
                 {
-                    if (!fs::exists(path))
+                    std::error_code ec;
+                    if (!fs::exists(path, ec) || ec)
                     {
                         spdlog::error("File '{}' doesn't exist.", path.u8string());
                         return;
@@ -248,7 +276,7 @@ struct BackgroundImageLoader::PendingImages
                     {
                     }
 
-                    if (std::ifstream is{path, std::ios_base::binary})
+                    if (FileIStream is{path})
                         images = load_image(is, path.u8string(), opts);
                     else
                     {
@@ -256,9 +284,16 @@ struct BackgroundImageLoader::PendingImages
                         return;
                     }
                 }
+                else if (buffer_str->empty())
+                {
+                    // a zero-byte zip entry, or a download that returned nothing; the path is a display
+                    // name, not something on disk
+                    spdlog::error("'{}' is empty.", path.u8string());
+                    return;
+                }
                 else
                 {
-                    std::istringstream is{buffer_str};
+                    SpanIStream is{*buffer_str};
                     images = load_image(is, path.u8string(), opts);
                 }
 
@@ -271,11 +306,10 @@ struct BackgroundImageLoader::PendingImages
     }
 };
 
-void BackgroundImageLoader::load_recent_file(int index)
+string BackgroundImageLoader::recent_file(int index) const
 {
     int idx = int(m_recent_files.size()) - 1 - index;
-    if (idx >= 0 && idx < int(m_recent_files.size()))
-        background_load(m_recent_files[idx], {}, true, nullptr, load_image_options());
+    return (idx >= 0 && idx < int(m_recent_files.size())) ? m_recent_files[idx] : string{};
 }
 
 void BackgroundImageLoader::add_recent_file(const string &f)
@@ -306,32 +340,121 @@ vector<string> BackgroundImageLoader::recent_files_short(int head_length, int ta
     return short_names;
 }
 
-void BackgroundImageLoader::background_load(const string filename, const string_view buffer, bool should_select,
-                                            ImagePtr to_replace, const ImageLoadOptions &opts,
-                                            ImageLoaded first_image_loaded)
+/// A miniz reader over an in-memory archive, ended when it goes out of scope.
+class ZipReader
+{
+public:
+    explicit ZipReader(string_view bytes)
+    {
+        memset(&m_zip, 0, sizeof(m_zip));
+        m_open = mz_zip_reader_init_mem(&m_zip, bytes.data(), bytes.size(), 0);
+    }
+    ~ZipReader()
+    {
+        if (m_open)
+            mz_zip_reader_end(&m_zip);
+    }
+    ZipReader(const ZipReader &)            = delete;
+    ZipReader &operator=(const ZipReader &) = delete;
+
+    explicit operator bool() const { return m_open; }
+
+    int num_entries() { return (int)mz_zip_reader_get_num_files(&m_zip); }
+    int locate(const string &entry_path) { return mz_zip_reader_locate_file(&m_zip, entry_path.c_str(), nullptr, 0); }
+
+    /// Stat entry `index`, failing for a directory.
+    bool stat(int index, mz_zip_archive_file_stat &st)
+    {
+        return mz_zip_reader_file_stat(&m_zip, index, &st) && !st.m_is_directory;
+    }
+
+    /// Read a stat'ed entry into `buffer`, failing for an implausible declared size or a failed decompression.
+    bool extract(const mz_zip_archive_file_stat &st, std::vector<char> &buffer)
+    {
+        if (!zip_entry_size_is_plausible(st.m_uncomp_size, st.m_comp_size, st.m_filename))
+            return false;
+
+        buffer.resize(st.m_uncomp_size);
+        if (!mz_zip_reader_extract_to_mem(&m_zip, st.m_file_index, buffer.data(), buffer.size(), 0))
+        {
+            spdlog::warn("Failed to extract '{}' from the zip archive", st.m_filename);
+            return false;
+        }
+        return true;
+    }
+
+private:
+    mz_zip_archive m_zip;
+    bool           m_open = false;
+};
+
+vector<std::pair<string, string>> zip_root_entries_with_suffix(string_view zip_bytes, const string &suffix)
+{
+    vector<std::pair<string, string>> found;
+
+    ZipReader zip{zip_bytes};
+    if (!zip)
+        return found;
+
+    string            suffix_lower = to_lower(suffix);
+    std::vector<char> buffer;
+    for (int i = 0, num = zip.num_entries(); i < num; ++i)
+    {
+        mz_zip_archive_file_stat stat;
+        if (!zip.stat(i, stat))
+            continue;
+
+        fs::path entry_path = fs::path(stat.m_filename);
+        // "root-level" means no directory component in the stored path
+        if (entry_path.has_parent_path())
+            continue;
+        string name = entry_path.filename().u8string();
+        if (name.size() < suffix_lower.size() ||
+            to_lower(name.substr(name.size() - suffix_lower.size())) != suffix_lower)
+            continue;
+
+        if (!zip.extract(stat, buffer))
+            continue;
+
+        found.emplace_back(name, string(buffer.begin(), buffer.end()));
+    }
+
+    return found;
+}
+
+std::optional<string> zip_extract_entry(string_view zip_bytes, const string &entry_path)
+{
+    ZipReader zip{zip_bytes};
+    if (!zip)
+        return std::nullopt;
+
+    int                      index = zip.locate(entry_path);
+    mz_zip_archive_file_stat stat;
+    std::vector<char>        buffer;
+    if (index < 0 || !zip.stat(index, stat) || !zip.extract(stat, buffer))
+        return std::nullopt;
+
+    return string(buffer.begin(), buffer.end());
+}
+
+void BackgroundImageLoader::background_load(const string filename, std::optional<string_view> buffer,
+                                            bool should_select, ImagePtr to_replace, const ImageLoadOptions &opts)
 {
     if (should_select)
         spdlog::debug("will select image '{}'", filename);
 
-    auto load_one = [this](const fs::path &path, const string_view buffer, bool add_to_recent, bool should_select,
-                           ImagePtr to_replace, const ImageLoadOptions &opts, const ImageLoaded &notify = {})
+    auto load_one = [this](const fs::path &path, std::optional<string_view> buffer, bool add_to_recent,
+                           bool should_select, ImagePtr to_replace, const ImageLoadOptions &opts)
     {
         try
         {
-            // Reserve storage before starting a worker that uses the job's address.
-            if (pending_images.size() == pending_images.capacity())
-                pending_images.reserve(pending_images.size() * 2 + 1);
-            auto completion = notify;
-            auto job = std::make_shared<PendingImages>(path.u8string(), buffer, path, opts, add_to_recent,
-                                                       should_select, to_replace);
-            job->first_image_loaded = std::move(completion);
-            pending_images.emplace_back(std::move(job));
+            pending_images.emplace_back(std::make_shared<PendingImages>(path.u8string(), buffer, path, opts,
+                                                                        add_to_recent, should_select, to_replace));
         }
         catch (const std::exception &e)
         {
             spdlog::error("Could not load image \"{}\": {}.", path.u8string(), e.what());
-            if (notify)
-                notify(nullptr);
+            return;
         }
     };
 
@@ -339,15 +462,14 @@ void BackgroundImageLoader::background_load(const string filename, const string_
     auto extract_and_schedule = [&](string_view zip_buffer, const string &zip_name, bool select_first,
                                     ImagePtr to_replace, const string &entry_pattern = "")
     {
-        mz_zip_archive zip;
-        memset(&zip, 0, sizeof(zip));
-        if (!mz_zip_reader_init_mem(&zip, zip_buffer.data(), zip_buffer.size(), 0))
+        ZipReader zip{zip_buffer};
+        if (!zip)
         {
             spdlog::error("Failed to open zip archive '{}'", zip_name);
             return 0;
         }
 
-        int num        = (int)mz_zip_reader_get_num_files(&zip);
+        int num        = zip.num_entries();
         int num_images = 0;
 
         spdlog::debug("Zip '{}' contains {} files, loading...", zip_name, num);
@@ -356,9 +478,7 @@ void BackgroundImageLoader::background_load(const string filename, const string_
         for (int i = 0; i < num; ++i)
         {
             mz_zip_archive_file_stat stat;
-            if (!mz_zip_reader_file_stat(&zip, i, &stat))
-                continue;
-            if (stat.m_is_directory)
+            if (!zip.stat(i, stat))
                 continue;
 
             fs::path entry_path = fs::path(stat.m_filename);
@@ -376,19 +496,14 @@ void BackgroundImageLoader::background_load(const string filename, const string_
             if (!entry_pattern.empty() && entry_path.u8string() != entry_pattern)
                 continue;
 
-            buffer.resize(stat.m_uncomp_size);
-            if (!mz_zip_reader_extract_to_mem(&zip, i, buffer.data(), buffer.size(), 0))
-            {
-                spdlog::warn("Failed to extract '{}' from '{}'", entry_path.u8string(), zip_name);
+            if (!zip.extract(stat, buffer))
                 continue;
-            }
 
-            string_view data{reinterpret_cast<char *>(buffer.data()), buffer.size()};
+            string_view data{buffer.data(), buffer.size()};
             // build a combined filename that prepends the zip path to the entry path
             string combined = zip_name + "/" + entry_path.u8string();
             // schedule async load; do not add each entry to recent files
-            load_one(fs::u8path(combined), data, false, select_first && num_images == 0, to_replace, opts,
-                     num_images == 0 ? first_image_loaded : ImageLoaded{});
+            load_one(fs::u8path(combined), data, false, select_first && num_images == 0, to_replace, opts);
             ++num_images;
 
             // If entry_pattern is set, we only want one entry
@@ -399,8 +514,6 @@ void BackgroundImageLoader::background_load(const string filename, const string_
         if (!num_images)
             spdlog::warn("No loadable images found in '{}'", zip_name);
 
-        mz_zip_reader_end(&zip);
-
         spdlog::info("Loading files in the zip archive took {:f} seconds.", timer.elapsed() / 1000.f);
 
         return num_images;
@@ -408,26 +521,28 @@ void BackgroundImageLoader::background_load(const string filename, const string_
 
     auto path = fs::u8path(filename);
 
-    if (!buffer.empty())
+    std::error_code path_ec;
+    if (buffer)
     {
-        // if we have a buffer, we assume it is a file that has been downloaded
-        // and we load it directly from the buffer
-        spdlog::info("Loading image '{}' from {:.0h} buffer.", filename, human_readible{buffer.size()});
+        // a buffer was supplied, so the bytes are there and `filename` is only a name
+        spdlog::info("Loading image '{}' from {:.0h} buffer.", filename, human_readible{buffer->size()});
 
         if (to_lower(get_extension(filename)) == ".zip")
         {
+            // a zip opened in its own right may be a session bundle
+            if (hdrview()->try_load_zip_as_session(*buffer, filename))
+                return;
+
             remove_recent_file(filename);
-            if (extract_and_schedule(buffer, filename, should_select, to_replace))
+            if (extract_and_schedule(*buffer, filename, should_select, to_replace))
                 add_recent_file(filename);
-            else if (first_image_loaded)
-                first_image_loaded(nullptr);
         }
         else
-            load_one(path, buffer, false, should_select, to_replace, opts, first_image_loaded);
+            load_one(path, buffer, false, should_select, to_replace, opts);
         return;
     }
 #if !defined(__EMSCRIPTEN__)
-    else if (fs::is_directory(path))
+    else if (fs::is_directory(path, path_ec) && !path_ec)
     {
         spdlog::info("Loading images from folder '{}'", filename);
 
@@ -453,6 +568,9 @@ void BackgroundImageLoader::background_load(const string filename, const string_
             }
         }
 
+        if (ec)
+            spdlog::error("Could not list directory '{}': {}.", filename, ec.message());
+
         sort(begin(entries), end(entries),
              [](const auto &a, const auto &b) { return natural_less(a.path().string(), b.path().string()); });
 
@@ -462,8 +580,11 @@ void BackgroundImageLoader::background_load(const string filename, const string_
             load_one(entries[i].path(), buffer, false, i == 0 ? should_select : false, to_replace, opts);
         }
 
-        // this moves the file to the top of the recent files list
-        add_recent_file(filename);
+        // only a folder that opened something belongs in the recent list
+        if (entries.empty())
+            spdlog::warn("No loadable images found in '{}'.", filename);
+        else
+            add_recent_file(filename); // this moves the folder to the top of the recent files list
     }
 #endif
     else // a regular file
@@ -475,7 +596,9 @@ void BackgroundImageLoader::background_load(const string filename, const string_
 
         auto zip_path = fs::u8path(zip_fn);
 
-        if (!fs::exists(zip_path) || !fs::is_regular_file(zip_path))
+        std::error_code zip_ec;
+        bool zip_exists = fs::exists(zip_path, zip_ec) && !zip_ec && fs::is_regular_file(zip_path, zip_ec) && !zip_ec;
+        if (!zip_exists)
         {
             spdlog::error("File '{}' does not exist or is not a regular file.", zip_path.u8string());
             return;
@@ -500,6 +623,11 @@ void BackgroundImageLoader::background_load(const string filename, const string_
                 return;
             }
             spdlog::info("Loading zip file data took {:f} seconds.", timer.elapsed() / 1000.f);
+
+            // a non-empty entry_fn means "re-extract this one already-known entry", not "a zip was just
+            // opened"; only the latter is a candidate session bundle
+            if (entry_fn.empty() && hdrview()->try_load_zip_as_session(string_view(buf.data(), buf.size()), zip_fn))
+                return;
 
             if (extract_and_schedule(string_view(buf.data(), buf.size()), zip_fn, should_select, to_replace, entry_fn))
                 add_recent_file(filename);
@@ -526,6 +654,7 @@ bool BackgroundImageLoader::add_watched_directory(const std::filesystem::path &d
         return false;
     }
     m_directories.emplace(canon_p);
+    m_explicit_directories.emplace(canon_p);
 
     if (!ignore_existing)
         return true;
@@ -543,13 +672,17 @@ bool BackgroundImageLoader::add_watched_directory(const std::filesystem::path &d
     return true;
 }
 
-void BackgroundImageLoader::remove_watched_directories(std::function<bool(const fs::path &)> criterion)
+void BackgroundImageLoader::remove_watched_directories(std::function<bool(const fs::path &)> criterion,
+                                                       bool                                  keep_explicit)
 {
     // Remove directories that match the criterion
     for (auto it = m_directories.begin(); it != m_directories.end();)
     {
-        if (criterion(*it))
+        if (criterion(*it) && !(keep_explicit && m_explicit_directories.count(*it)))
+        {
+            m_explicit_directories.erase(*it);
             it = m_directories.erase(it);
+        }
         else
             ++it;
     }
@@ -567,75 +700,83 @@ void BackgroundImageLoader::remove_watched_directories(std::function<bool(const 
 
 void BackgroundImageLoader::get_loaded_images(function<void(ImagePtr, ImagePtr, bool)> callback)
 {
-    // move elements matching the criterion to the end of the vector, and then erase all matching elements
-    pending_images.erase(std::remove_if(pending_images.begin(), pending_images.end(),
-                                        [this, &callback](shared_ptr<PendingImages> p)
-                                        {
-                                            // if the computation isn't ready, we return false to indicate that we can't
-                                            // yet remove this entry
-                                            if (!p->computation.ready())
-                                                return false;
-
-                                            // finalize the computation
-                                            p->computation.wait();
-
-                                            if (p->discarded)
-                                                return true;
-
-                                            if (p->first_image_loaded)
-                                                p->first_image_loaded(p->images.empty() ? nullptr : p->images.front());
-
-                                            // once the async computation is ready, we can access the resulting
-                                            // images and return true to report that we can remove this entry from
-                                            // pending_images
-                                            if (p->images.empty())
-                                                return true;
-
-                                            for (size_t i = 0; i < p->images.size(); ++i)
-                                                callback(p->images[i], p->to_replace,
-                                                         p->should_select &&
-                                                             i == 0); // i == 0 to always select the first of the
-                                                                      // possibly multiple 'should_select' images
-
-                                            // if loading was successful, add the filename to the recent list
-                                            if (p->add_to_recent)
-                                                add_recent_file(p->filename);
-
-                                            return true;
-                                        }),
-                         pending_images.end());
-}
-
-void BackgroundImageLoader::discard_pending_images()
-{
-    // Workers capture their job by address. Keep it alive until the usual drain sees it finish.
-    for (auto &p : pending_images)
+    // take the finished loads out of the pending list before running any callbacks, since a callback may
+    // schedule further loads and nothing should be walking pending_images while that happens
+    vector<shared_ptr<PendingImages>> finished;
+    for (auto it = pending_images.begin(); it != pending_images.end();)
     {
-        p->discarded = true;
-        p->first_image_loaded = {};
+        if ((*it)->computation.ready())
+        {
+            finished.push_back(std::move(*it));
+            it = pending_images.erase(it);
+        }
+        else
+            ++it;
     }
-}
 
-int BackgroundImageLoader::num_pending_images() const
-{
-    return int(std::count_if(pending_images.begin(), pending_images.end(),
-                             [](const auto &p) { return !p->discarded; }));
+    for (auto &p : finished)
+    {
+        // finalize the computation
+        try
+        {
+            p->computation.wait();
+        }
+        catch (const std::exception &e)
+        {
+            spdlog::error("Could not load image \"{}\": {}.", p->filename, e.what());
+            continue;
+        }
+
+        if (p->images.empty())
+            continue;
+
+        // only the first image replaces to_replace and gets selected; the rest are plain additions
+        for (size_t i = 0; i < p->images.size(); ++i)
+            callback(p->images[i], i == 0 ? p->to_replace : ImagePtr{}, p->should_select && i == 0);
+
+        // if loading was successful, add the filename to the recent list
+        if (p->add_to_recent)
+            add_recent_file(p->filename);
+
+        // a later in-flight reload of the same image should replace the image that just replaced it,
+        // not arrive as a duplicate
+        if (p->to_replace)
+        {
+            auto replacement = p->images.front();
+            auto retarget    = [&](vector<shared_ptr<PendingImages>> &v)
+            {
+                for (auto &q : v)
+                    if (q && q != p && q->to_replace == p->to_replace)
+                        q->to_replace = replacement;
+            };
+            retarget(finished);
+            retarget(pending_images);
+        }
+    }
 }
 
 void BackgroundImageLoader::load_new_and_modified_files()
 {
     // reload any modified files
-    bool any_reloaded = false;
     for (int i = 0; i < hdrview()->num_images(); ++i)
     {
         auto img = hdrview()->image(i);
-        if (!fs::exists(img->path))
+
+        if (img->is_live)
+            continue; // its pixels are pushed in by another process; no file to watch
+
+        std::error_code ec;
+        if (!fs::exists(img->path, ec) || ec)
         {
-            spdlog::warn("File[{}] '{}' no longer exists, skipping reload.", i, img->path.u8string());
+            // this loop revisits every loaded image on each poll, so m_missing_files_warned is what limits
+            // the warning to once per disappearance
+            if (m_missing_files_warned.insert(img->path).second)
+                spdlog::warn("File[{}] '{}' no longer exists, skipping reload.", i, img->path.u8string());
             if (auto it = m_existing_files.find(img->path); it != m_existing_files.end())
                 m_existing_files.erase(it);
             continue;
         }
+        m_missing_files_warned.erase(img->path);
 
         fs::file_time_type last_modified;
         try
@@ -653,12 +794,8 @@ void BackgroundImageLoader::load_new_and_modified_files()
             // fails.
             img->last_modified = last_modified;
             hdrview()->reload_image(img);
-            any_reloaded = true;
         }
     }
-
-    if (!any_reloaded)
-        spdlog::debug("No modified files found to reload.");
 
     // load new files
     std::error_code ec;
@@ -724,200 +861,312 @@ void BackgroundImageLoader::draw_gui()
     }
 }
 
+// at four float channels, the pixel cap alone is already 4 GB
+static constexpr int64_t k_max_image_dimension = 65536;
+static constexpr int64_t k_max_image_pixels    = 1ll << 28;
+
+void check_image_dimensions(int64_t width, int64_t height, string_view format)
+{
+    if (width <= 0 || height <= 0)
+        throw std::invalid_argument{fmt::format("{}: image has no pixels ({}x{}).", format, width, height)};
+
+    if (width > k_max_image_dimension || height > k_max_image_dimension || width * height > k_max_image_pixels)
+        throw std::invalid_argument{
+            fmt::format("{}: image dimensions {}x{} are implausibly large.", format, width, height)};
+}
+
+// DEFLATE cannot expand data by more than 1032:1, so a larger ratio is a claim the archive's own bytes
+// cannot back; stored entries have a ratio of 1
+static constexpr uint64_t k_max_zip_expansion_ratio = 1032;
+// a bound the ratio test cannot catch: an archive can honestly hold gigabytes of compressible data, and the
+// entry is read whole into memory before anything finds out it isn't an image
+static constexpr uint64_t k_max_zip_entry_bytes = 2ull << 30;
+
+bool zip_entry_size_is_plausible(uint64_t uncompressed_size, uint64_t compressed_size, string_view entry_name)
+{
+    if (uncompressed_size > k_max_zip_entry_bytes)
+    {
+        spdlog::warn("Skipping zip entry '{}': it declares {:.0h}, more than any image HDRView can load.", entry_name,
+                     human_readible{(size_t)uncompressed_size});
+        return false;
+    }
+
+    // an empty entry still compresses to a non-empty stream, so clamp the divisor to 1
+    if (uncompressed_size > k_max_zip_expansion_ratio * std::max<uint64_t>(compressed_size, 1))
+    {
+        spdlog::warn("Skipping zip entry '{}': it declares {:.0h} stored in {:.0h}, which no deflate stream "
+                     "could expand to.",
+                     entry_name, human_readible{(size_t)uncompressed_size}, human_readible{(size_t)compressed_size});
+        return false;
+    }
+
+    return true;
+}
+
 const ImageLoadOptions &load_image_options() { return s_opts; }
 
-const ImageLoadOptions &load_image_options_gui()
+void draw_load_image_options_dialog(bool &open)
 {
-    ImGui::TextWrapped("These options control how images are loaded. They will be applied to all images opened "
-                       "from now on, including those opened via the main \"Open image\" dialog.");
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    static char buf[256] = "";
-    if (s_opts.channel_selector != buf)
-        snprintf(buf, sizeof(buf), "%s", s_opts.channel_selector.c_str());
-    if (ImGui::InputTextWithHint("Channel selector", ICON_MY_FILTER " Filter 'include,-exclude'", buf,
-                                 IM_ARRAYSIZE(buf)))
-        s_opts.channel_selector = string(buf);
-    ImGui::Tooltip(
-        "If the image file contains multiple images or channels (e.g. multi-part EXR files), you can specify "
-        "which part(s) to load here. This is a comma-separated list of part,layer, or channel names to include or "
-        "(prefixed with '-') exclude.\n\n"
-        "For example, \"diffuse,specular\" will only load layers which contain either of these two words, and \"-.A\" "
-        "would exclude channels named \"A\". Leave empty to load all parts.");
-
-    ImGui::Checkbox("Override file's color profile", &s_opts.override_profile);
-    ImGui::Tooltip(
-        "By default, HDRView tries to detect the color profile of the image from metadata stored in the file. "
-        "Enabling this option instructs HDRView to ignore any color profile information in the file and instead use "
-        "the settings you select below.");
-
-    if (s_opts.override_profile)
+    if (ImGui::BeginModalDialog("Image loading options...", open, ImGui::DialogPosition::Center))
     {
-        ImGui::Indent();
-        // ImGui::BeginDisabled(!s_opts.override_profile);
+        ImGui::PushTextWrapPos(350.0f);
+        ImGui::Text("These options control how images are loaded. They will be applied to all images opened "
+                    "from now on, including those opened via the main \"Open image\" dialog.");
 
-        if (ImGui::BeginCombo("Color gamut", color_gamut_name(s_opts.gamut_override), ImGuiComboFlags_HeightLargest))
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        static char buf[256] = "";
+        if (s_opts.channel_selector != buf)
+            snprintf(buf, sizeof(buf), "%s", s_opts.channel_selector.c_str());
+        if (ImGui::InputTextWithHint("Channel selector", ICON_MY_FILTER " Filter 'include,-exclude'", buf,
+                                     IM_ARRAYSIZE(buf)))
+            s_opts.channel_selector = string(buf);
+        ImGui::Tooltip("If the image file contains multiple images or channels (e.g. multi-part EXR files), you can "
+                       "specify which part(s) to load here. This is a comma-separated list of part,layer, or channel "
+                       "names to include or (prefixed with '-') exclude.\n\n For example, \"diffuse,specular\" will "
+                       "only load layers which contain either of these two words, and \"-.A\" would exclude channels "
+                       "named \"A\". Leave empty to load all parts.");
+
+        ImGui::Checkbox("Override file's transparency type", &s_opts.override_transparency);
+        ImGui::Tooltip("By default HDRView follows what the file says about its alpha channel. Enable this to state "
+                       "the interpretation yourself, for a file whose semi-transparent areas read too dark or too "
+                       "bright, or whose fourth channel is really a mask rather than transparency.");
+
+        if (s_opts.override_transparency)
         {
-            auto csn = color_gamut_names();
-            for (ColorGamut n = ColorGamut_FirstNamed; n <= ColorGamut_LastNamed; ++n)
+            ImGui::Indent();
+            ImGui::PushItemWidth(ImGui::CalcItemWidth() - ImGui::GetStyle().IndentSpacing);
+            if (ImGui::BeginCombo("Transparency", transparency_override_name(s_opts.transparency_override)))
             {
-                auto       cg          = (ColorGamut_)n;
-                const bool is_selected = (s_opts.gamut_override == n);
-                if (ImGui::Selectable(csn[n], is_selected))
-                    s_opts.gamut_override = cg;
-
-                // Set the initial focus when opening the combo (scrolling + keyboard
-                // navigation focus)
-                if (is_selected)
-                    ImGui::SetItemDefaultFocus();
-            }
-            ImGui::EndCombo();
-        }
-
-        if (ImGui::BeginCombo("Transfer function", transfer_function_name(s_opts.tf_override).c_str()))
-        {
-            for (TransferFunction::Type i = TransferFunction::Linear; i < TransferFunction::Count; ++i)
-            {
-                auto       t           = (TransferFunction::Type_)i;
-                const bool is_selected = (s_opts.tf_override.type == t);
-                if (ImGui::Selectable(transfer_function_name({t, s_opts.tf_override.gamma}).c_str(), is_selected))
-                    s_opts.tf_override.type = t;
-                if (is_selected)
-                    ImGui::SetItemDefaultFocus();
-            }
-            ImGui::EndCombo();
-        }
-
-        ImGui::BeginDisabled(s_opts.tf_override.type != TransferFunction::Gamma);
-        if (s_opts.tf_override.type == TransferFunction::Gamma)
-            ImGui::SliderFloat("Gamma", &s_opts.tf_override.gamma, 0.1f, 5.f);
-        ImGui::EndDisabled();
-
-        // ImGui::EndDisabled();
-        ImGui::Unindent();
-    }
-
-    ImGui::Checkbox("Keep file's primaries and only linearize on load", &s_opts.keep_primaries);
-    ImGui::Tooltip(
-        "HDRView can either 1) convert all pixel values to the working linear Rec709/sRGB color space upon loading, or "
-        "2) only linearize the pixel values on load while retaining the file's original color gamut/primaries.\n\n"
-        "With option 2, HDRView will still try to deduce the file's primaries during load, but it keeps the color "
-        "values in the file's color space, only transforming colors to HDRView's working color space during display. "
-        "This can be useful if you want to inspect the (linearized) pixel values in the image's native color space. It"
-        "is exact when the file unambiguously defines the color primaries via CICP, but color shifts may occur if the "
-        "color space is specified using a general ICC profile.");
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    if (ImGui::BeginTable("FormatOrderTable", 3,
-                          ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Reorderable |
-                              ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_Sortable |
-                              ImGuiTableFlags_SortTristate))
-    {
-        ImGui::TableSetupScrollFreeze(0, 1); // Freeze the header row
-        ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoSort, 0.0f, 0);
-        ImGui::TableSetupColumn(" ", ImGuiTableColumnFlags_None, 0.0f, 1); // Only this column is sortable
-        ImGui::TableSetupColumn("Image loading format order (drag to reorder):", ImGuiTableColumnFlags_NoSort, 0.0f, 2);
-        ImGui::TableHeadersRow();
-
-        // Handle sorting
-        if (ImGuiTableSortSpecs *sort_specs = ImGui::TableGetSortSpecs())
-        {
-            if (sort_specs->SpecsDirty && sort_specs->SpecsCount > 0)
-            {
-                const ImGuiTableColumnSortSpecs &spec = sort_specs->Specs[0];
-                if (spec.ColumnIndex == 1) // Only sort if the "Enabled" column is selected
+                for (TransparencyType a = 0; a < TransparencyType_COUNT; ++a)
                 {
-                    std::stable_sort(g_loaders.begin(), g_loaders.end(),
-                                     [spec](const LoaderEntry &a, const LoaderEntry &b)
-                                     {
-                                         if (spec.SortDirection == ImGuiSortDirection_Ascending)
-                                             return a.enabled < b.enabled;
-                                         else if (spec.SortDirection == ImGuiSortDirection_Descending)
-                                             return a.enabled > b.enabled;
-                                         else
-                                             return false;
-                                     });
+                    const bool is_selected = s_opts.transparency_override == a;
+                    if (ImGui::Selectable(transparency_override_name(a), is_selected))
+                        s_opts.transparency_override = a;
+
+                    if (is_selected)
+                        ImGui::SetItemDefaultFocus();
                 }
-                sort_specs->SpecsDirty = false;
+                ImGui::EndCombo();
             }
+            ImGui::Tooltip("\"None\" loads a fourth channel as ordinary data rather than transparency: it is grouped "
+                           "on its own and nothing is multiplied by it.\n\nThe two premultiplied kinds differ in "
+                           "where the multiply happened. Nearly every application multiplies the encoded values, "
+                           "which is \"after transfer\"; \"in linear light\" is the other order, and the two coincide "
+                           "for formats whose samples are already linear.");
+            ImGui::PopItemWidth();
+            ImGui::Unindent();
         }
 
-        int drag_src = -1, drag_dst = -1;
-        for (int n = 0; n < (int)g_loaders.size(); n++)
+        ImGui::Checkbox("Override file's color profile", &s_opts.override_profile);
+        ImGui::Tooltip("By default, HDRView tries to detect the color profile of the image from metadata stored in the "
+                       "file. Enabling this option instructs HDRView to ignore any color profile information in the "
+                       "file and instead use the settings you select below.");
+
+        if (s_opts.override_profile)
         {
-            ImGui::TableNextRow();
+            ImGui::Indent();
+            // item width comes from the window, not the current indent, so narrow by the indent to keep the
+            // labels (drawn just past each widget) aligned with the non-indented widgets above
+            ImGui::PushItemWidth(ImGui::CalcItemWidth() - ImGui::GetStyle().IndentSpacing);
+            // ImGui::BeginDisabled(!s_opts.override_profile);
 
-            // Order number column
-            ImGui::TableSetColumnIndex(0);
-            ImGui::Text("%d", n + 1);
-
-            // Enabled checkbox column
-            ImGui::TableSetColumnIndex(1);
-            ImGui::PushID(n);
-            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, 0.0f));
-            ImGui::Checkbox("##enabled", &g_loaders[n].enabled);
-            ImGui::PopStyleVar();
-            ImGui::PopID();
-
-            // Format name column
-            ImGui::TableSetColumnIndex(2);
-            if (!g_loaders[n].enabled)
-                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-
-            // Remove highlight for Selectable
-            ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0, 0, 0, 0));        // No highlight when selected
-            ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0, 0, 0, 0)); // No highlight on hover
-
-            if (ImGui::Selectable(g_loaders[n].name.c_str(), false,
-                                  ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_NoAutoClosePopups))
+            if (ImGui::BeginCombo("Color gamut", color_gamut_name(s_opts.gamut_override),
+                                  ImGuiComboFlags_HeightLargest))
             {
-            }
-            ImGui::PopStyleColor(2);
-            if (!g_loaders[n].enabled)
-                ImGui::PopStyleColor();
+                auto csn = color_gamut_names();
+                for (ColorGamut n = ColorGamut_FirstNamed; n <= ColorGamut_LastNamed; ++n)
+                {
+                    auto       cg          = (ColorGamut_)n;
+                    const bool is_selected = (s_opts.gamut_override == n);
+                    if (ImGui::Selectable(csn[n], is_selected))
+                        s_opts.gamut_override = cg;
 
-            // allow reordering by dragging. just record the source and destination indices
-            if (ImGui::IsItemActive() && !ImGui::IsItemHovered())
-            {
-                drag_src = n;
-                drag_dst = n + (ImGui::GetMouseDragDelta(0).y < 0.f ? -1 : 1);
+                    // Set the initial focus when opening the combo (scrolling + keyboard
+                    // navigation focus)
+                    if (is_selected)
+                        ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
             }
+
+            if (ImGui::BeginCombo("Transfer function", transfer_function_name(s_opts.tf_override).c_str()))
+            {
+                for (TransferFunction::Type i = TransferFunction::Linear; i < TransferFunction::Count; ++i)
+                {
+                    auto       t           = (TransferFunction::Type_)i;
+                    const bool is_selected = (s_opts.tf_override.type == t);
+                    if (ImGui::Selectable(transfer_function_name({t, s_opts.tf_override.gamma}).c_str(), is_selected))
+                        s_opts.tf_override.type = t;
+                    if (is_selected)
+                        ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
+            }
+
+            ImGui::BeginDisabled(s_opts.tf_override.type != TransferFunction::Gamma);
+            if (s_opts.tf_override.type == TransferFunction::Gamma)
+                ImGui::SliderFloat("Gamma", &s_opts.tf_override.gamma, 0.1f, 5.f);
+            ImGui::EndDisabled();
+
+            // ImGui::EndDisabled();
+            ImGui::PopItemWidth();
+            ImGui::Unindent();
         }
 
-        // now that we are outside the loop, perform the reordering if needed
-        if (drag_src >= 0 && drag_dst >= 0 && drag_dst < (int)g_loaders.size() && drag_src != drag_dst)
+        ImGui::Checkbox("Keep file's primaries and only linearize on load", &s_opts.keep_primaries);
+        ImGui::Tooltip(
+            "HDRView can either 1) convert all pixel values to the working linear Rec709/sRGB color space upon "
+            "loading, or 2) only linearize the pixel values on load while retaining the file's original color "
+            "gamut/primaries.\n\n With option 2, HDRView will still try to deduce the file's primaries during load, "
+            "but it keeps the color values in the file's color space, only transforming colors to HDRView's working "
+            "color space during display. This can be useful if you want to inspect the (linearized) pixel values in "
+            "the image's native color space. It is exact when the file unambiguously defines the color primaries via "
+            "CICP, but color shifts may occur if the color space is specified using a general ICC profile.");
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
         {
-            std::swap(g_loaders[drag_src], g_loaders[drag_dst]);
-            ImGui::ResetMouseDragDelta();
+            // the checkbox and the slider are two views of one number: a ceiling in stops, infinity for none
+            bool full = !std::isfinite(s_opts.gainmap_headroom);
+            if (ImGui::Checkbox("Reconstruct HDR gain maps fully", &full))
+                s_opts.gainmap_headroom = full ? k_full_gainmap_headroom : 2.f;
+            ImGui::Tooltip("Some HDR photos -- from iPhones, and from recent Android phones -- store an SDR image "
+                           "plus a gain map saying how much brighter the HDR rendition is. HDRView's working space "
+                           "is unbounded, so by default it reconstructs the whole HDR rendition.\n\nTurn this off to "
+                           "cap how far the reconstruction goes, or to see the SDR image the file actually stores.");
+
+            if (!full)
+            {
+                ImGui::Indent();
+                ImGui::PushItemWidth(ImGui::CalcItemWidth() - ImGui::GetStyle().IndentSpacing);
+
+                ImGui::SliderFloat("Gain map headroom", &s_opts.gainmap_headroom, 0.f, 10.f, "%.2f stops");
+                ImGui::Tooltip("Stops of brightening to reconstruct, at most. A file whose gain map asks for less "
+                               "than this is unaffected; zero shows the SDR image as stored.");
+
+                ImGui::PopItemWidth();
+                ImGui::Unindent();
+            }
+
+            ImGui::Checkbox("Keep the renditions a gain-mapped file stores", &s_opts.gainmap_renditions);
+            ImGui::Tooltip("A gain-mapped file holds a base rendition plus a map, and the image above is the two "
+                           "combined. With this on, both are kept as their own \"base\" and \"gainmap\" channel "
+                           "groups, so everything in the file is loaded rather than only the result.\n\nCosts "
+                           "roughly 75% more memory for a color image with a single-channel map.");
         }
 
-        ImGui::EndTable();
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        if (ImGui::BeginTable("FormatOrderTable", 3,
+                              ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Reorderable |
+                                  ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_Sortable |
+                                  ImGuiTableFlags_SortTristate))
+        {
+            ImGui::TableSetupScrollFreeze(0, 1); // Freeze the header row
+            ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoSort, 0.0f, 0);
+            ImGui::TableSetupColumn(" ", ImGuiTableColumnFlags_None, 0.0f, 1); // Only this column is sortable
+            ImGui::TableSetupColumn("Image loading format order (drag to reorder):", ImGuiTableColumnFlags_NoSort, 0.0f,
+                                    2);
+            ImGui::TableHeadersRow();
+
+            // Handle sorting
+            if (ImGuiTableSortSpecs *sort_specs = ImGui::TableGetSortSpecs())
+            {
+                if (sort_specs->SpecsDirty && sort_specs->SpecsCount > 0)
+                {
+                    const ImGuiTableColumnSortSpecs &spec = sort_specs->Specs[0];
+                    if (spec.ColumnIndex == 1) // Only sort if the "Enabled" column is selected
+                    {
+                        std::stable_sort(g_loaders.begin(), g_loaders.end(),
+                                         [spec](const LoaderEntry &a, const LoaderEntry &b)
+                                         {
+                                             if (spec.SortDirection == ImGuiSortDirection_Ascending)
+                                                 return a.enabled < b.enabled;
+                                             else if (spec.SortDirection == ImGuiSortDirection_Descending)
+                                                 return a.enabled > b.enabled;
+                                             else
+                                                 return false;
+                                         });
+                    }
+                    sort_specs->SpecsDirty = false;
+                }
+            }
+
+            int drag_src = -1, drag_dst = -1;
+            for (int n = 0; n < (int)g_loaders.size(); n++)
+            {
+                ImGui::TableNextRow();
+
+                // Order number column
+                ImGui::TableSetColumnIndex(0);
+                ImGui::Text("%d", n + 1);
+
+                // Enabled checkbox column
+                ImGui::TableSetColumnIndex(1);
+                ImGui::PushID(n);
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, 0.0f));
+                ImGui::Checkbox("##enabled", &g_loaders[n].enabled);
+                ImGui::PopStyleVar();
+                ImGui::PopID();
+
+                // Format name column
+                ImGui::TableSetColumnIndex(2);
+                if (!g_loaders[n].enabled)
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+
+                // Remove highlight for Selectable
+                ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0, 0, 0, 0));        // No highlight when selected
+                ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0, 0, 0, 0)); // No highlight on hover
+
+                if (ImGui::Selectable(g_loaders[n].name.c_str(), false,
+                                      ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_NoAutoClosePopups))
+                {
+                }
+                ImGui::PopStyleColor(2);
+                if (!g_loaders[n].enabled)
+                    ImGui::PopStyleColor();
+
+                // allow reordering by dragging. just record the source and destination indices
+                if (ImGui::IsItemActive() && !ImGui::IsItemHovered())
+                {
+                    drag_src = n;
+                    drag_dst = n + (ImGui::GetMouseDragDelta(0).y < 0.f ? -1 : 1);
+                }
+            }
+
+            // now that we are outside the loop, perform the reordering if needed
+            if (drag_src >= 0 && drag_dst >= 0 && drag_dst < (int)g_loaders.size() && drag_src != drag_dst)
+            {
+                std::swap(g_loaders[drag_src], g_loaders[drag_dst]);
+                ImGui::ResetMouseDragDelta();
+            }
+
+            ImGui::EndTable();
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        auto result = ImGui::DialogButtons("OK", "Reset options to defaults");
+        if (result == ImGui::DialogResult::Confirm)
+            ImGui::CloseCurrentPopup();
+        else if (result == ImGui::DialogResult::Cancel)
+        {
+            s_opts    = ImageLoadOptions{};
+            g_loaders = default_loaders();
+            ImGui::CloseCurrentPopup();
+        }
+
+        ImGui::EndPopup();
     }
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    if (ImGui::Button("Reset options to defaults"))
-    {
-        s_opts    = ImageLoadOptions{};
-        g_loaders = default_loaders();
-    }
-
-    ImGui::SameLine();
-
-    string filename;
-
-    if (ImGui::Button("OK", HelloImGui::EmToVec2(4.f, 0.f)))
-        ImGui::CloseCurrentPopup();
-
-    return s_opts;
 }
 
 vector<ImagePtr> load_image(istream &is, string_view filename, const ImageLoadOptions &opts)
@@ -930,8 +1179,7 @@ vector<ImagePtr> load_image(istream &is, string_view filename, const ImageLoadOp
             throw invalid_argument("Invalid input stream");
 
         vector<ImagePtr> images;
-        int              num_successful = 0;
-        string           active_loader  = "";
+        string           active_loader = "";
         for (auto &loader : g_loaders)
         {
             if (!loader.enabled)
@@ -955,15 +1203,42 @@ vector<ImagePtr> load_image(istream &is, string_view filename, const ImageLoadOp
         std::streampos size = is.tellg();
         is.seekg(pos);
 
+        // EXR and JPEG XL apply the channel selector while decoding; every other loader ignores it, so
+        // apply it here to whatever they produced
+        ImGuiTextFilter filter{opts.channel_selector.c_str()};
+        filter.Build();
+
+        vector<ImagePtr> kept;
+        kept.reserve(images.size());
         for (auto i : images)
         {
             try
             {
-                i->finalize();
-                i->filename   = filename;
-                i->short_name = i->file_and_partname();
-                i->size_bytes = static_cast<size_t>(size);
+                if (!opts.channel_selector.empty())
+                {
+                    // qualify each channel by its part and prefix a '.', so a selector like "-.A" excludes
+                    // a bare "A" as well as a layer's "diffuse.A"
+                    auto excluded = [&](const Channel &c)
+                    {
+                        auto name = i->partname.empty() ? "." + c.name : fmt::format(".{}.{}", i->partname, c.name);
+                        return !filter.PassFilter(name.c_str());
+                    };
+                    i->channels.erase(remove_if(begin(i->channels), end(i->channels), excluded), end(i->channels));
 
+                    if (i->channels.empty())
+                    {
+                        spdlog::debug("Skipping part '{}': no channels match the selector '{}'", i->partname,
+                                      opts.channel_selector);
+                        continue;
+                    }
+                }
+
+                i->filename   = filename;
+                i->size_bytes = static_cast<size_t>(size);
+                // the loaders have already applied the override to transparency; record the option itself so a
+                // reload or a saved session can repeat it
+                if (opts.override_transparency)
+                    i->transparency_override = opts.transparency_override;
                 // If multiple image "parts" were loaded and they have names, store these names in the image's
                 // channel selector. This is useful if we later want to reload a specific image part from the
                 // original file.
@@ -979,7 +1254,10 @@ vector<ImagePtr> load_image(istream &is, string_view filename, const ImageLoadOp
                     else
                         i->channel_selector = opts.channel_selector;
                 }
-                ++num_successful;
+                i->short_name = i->file_and_partname();
+
+                i->finalize();
+                kept.push_back(i);
             }
             catch (const exception &e)
             {
@@ -987,9 +1265,9 @@ vector<ImagePtr> load_image(istream &is, string_view filename, const ImageLoadOp
                 continue; // skip this image
             }
         }
-        spdlog::info("Loaded {} images from {} using {} in {:f} seconds.", num_successful, filename, active_loader,
+        spdlog::info("Loaded {} images from {} using {} in {:f} seconds.", kept.size(), filename, active_loader,
                      timer.elapsed() / 1000.f);
-        return images;
+        return kept;
     }
     catch (const exception &e)
     {

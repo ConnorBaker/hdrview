@@ -1,6 +1,8 @@
 #include "dds.h"
 #include "colorspace.h"
+#include "endian-utils.h"
 #include "image.h"
+#include <cstring>
 #include <iostream>
 #include <spdlog/fmt/fmt.h>
 #include <stdexcept>
@@ -22,6 +24,9 @@
 #include "bcdec.h"
 
 #include <smalldds.h>
+
+#include "imageio/alpha.h"
+#include "imageio/image_loader.h"
 
 #if defined(__clang__)
 #pragma clang diagnostic pop
@@ -149,6 +154,10 @@ vector<ImagePtr> load_uncompressed(const DDSFile::ImageData *data, DDSFile &dds,
     {
         auto masks  = dds.header.pixel_format.masks;
         auto shifts = dds.right_shifts;
+
+        // a bitmasked pixel is Bpp bytes wide (1 for A8/L8, 2 for the 16-bit formats), stored little-endian
+        auto read_packed = [Bpp](const uint8_t *p)
+        { return read_partial_as<uint32_t>(p, (size_t)Bpp, Endian::Little); };
         // special cases
         if (fmt == DXGI::R9G9B9E5_SHAREDEXP)
         {
@@ -157,7 +166,7 @@ vector<ImagePtr> load_uncompressed(const DDSFile::ImageData *data, DDSFile &dds,
             int u8_index = 0;
             for (int i = 0; i < w * h; ++i, u8_index += Bpp)
             {
-                uint32_t packed = reinterpret_cast<const uint32_t *>(data->bytes() + u8_index)[0];
+                uint32_t packed = read_packed(data->bytes() + u8_index);
                 auto     r      = (packed & masks[0]) >> shifts[0];
                 auto     g      = (packed & masks[1]) >> shifts[1];
                 auto     b      = (packed & masks[2]) >> shifts[2];
@@ -208,7 +217,7 @@ vector<ImagePtr> load_uncompressed(const DDSFile::ImageData *data, DDSFile &dds,
             int u8_index = 0;
             for (int i = 0; i < w * h; ++i, u8_index += Bpp)
             {
-                uint32_t packed = reinterpret_cast<const uint32_t *>(data->bytes() + u8_index)[0];
+                uint32_t packed = read_packed(data->bytes() + u8_index);
 
                 image->channels[0](i) = xr_bias_to_float((packed & masks[0]) >> shifts[0]);
                 image->channels[1](i) = xr_bias_to_float((packed & masks[1]) >> shifts[1]);
@@ -228,6 +237,11 @@ vector<ImagePtr> load_uncompressed(const DDSFile::ImageData *data, DDSFile &dds,
                 // mask_c = max(c, mask_c);
                 while (mask_c < 4 && masks[mask_c] == 0) ++mask_c;
 
+                // a file declaring fewer non-empty masks than it has channels runs this past the last of
+                // the four that masks/bit_counts/right_shifts hold
+                if (mask_c >= 4)
+                    break;
+
                 bool snorm = dds.bitmask_was_bump_du_dv;
 
                 float multiplier = snorm ? 1.f / float((1 << (dds.bit_counts[mask_c] - 1)) - 1)
@@ -235,7 +249,7 @@ vector<ImagePtr> load_uncompressed(const DDSFile::ImageData *data, DDSFile &dds,
 
                 for (int i = 0; i < w * h; ++i, u8_index += Bpp)
                 {
-                    uint32_t packed = reinterpret_cast<const uint32_t *>(data->bytes() + u8_index)[0];
+                    uint32_t packed = read_packed(data->bytes() + u8_index);
 
                     // shift everything to the right end of a 32-bit int
                     auto shifted = (packed & masks[mask_c]) << (32 - shifts[mask_c] - dds.bit_counts[mask_c]);
@@ -405,6 +419,17 @@ vector<ImagePtr> load_compressed(const DDSFile::ImageData *data, const DDSFile &
                     for (int bx = 0; bx < width_in_blocks; ++bx)
                     {
                         auto block = start_of_slice + (by * width_in_blocks + bx) * block_size;
+
+                        // bcdec reads each block as two unsigned long longs straight out of the pointer it
+                        // is given, but a DXT10 header (which BC6H and BC7 require) puts the pixel data at
+                        // byte 148, leaving every block 4-aligned. Stage those through an aligned buffer;
+                        // block_size is 8 or 16, so it always fits.
+                        alignas(unsigned long long) uint8_t aligned_block[16];
+                        if (reinterpret_cast<uintptr_t>(block) % alignof(unsigned long long) != 0)
+                        {
+                            std::memcpy(aligned_block, block, block_size);
+                            block = aligned_block;
+                        }
 
                         switch (cmp)
                         {
@@ -617,11 +642,17 @@ bool is_dds_image(std::istream &is) noexcept
 {
     try
     {
-        DDSFile dds;
-        auto    result = dds.load(is);
+        // DDSFile::load() reads the whole file before looking at it, so check the magic number first
+        char magic[4] = {};
+        bool result   = is.read(magic, sizeof(magic)) && std::memcmp(magic, DDSFile::Magic, sizeof(magic)) == 0;
+        if (result)
+        {
+            DDSFile dds;
+            result = dds.load(is).type != Result::Error;
+        }
         is.clear();
         is.seekg(0);
-        return result.type != Result::Error;
+        return result;
     }
     catch (...)
     {
@@ -631,7 +662,7 @@ bool is_dds_image(std::istream &is) noexcept
     }
 }
 
-vector<ImagePtr> load_dds_image(istream &is, string_view filename, const ImageLoadOptions & /*opts*/)
+vector<ImagePtr> load_dds_image(istream &is, string_view filename, const ImageLoadOptions &opts)
 {
     ScopedMDC mdc{"IO", "DDS"};
     DDSFile   dds;
@@ -642,6 +673,9 @@ vector<ImagePtr> load_dds_image(istream &is, string_view filename, const ImageLo
         spdlog::warn(result.message);
     else if (result.type == Result::Info)
         spdlog::info(result.message);
+
+    // load() only reads the header; populate_image_data() is what allocates from it.
+    check_image_dimensions(dds.header.width, dds.header.height, "DDS");
 
     result = dds.populate_image_data();
     if (result.type == Result::Error)
@@ -700,12 +734,41 @@ vector<ImagePtr> load_dds_image(istream &is, string_view filename, const ImageLo
         {
             ImagePtr image = new_images[i];
 
+            // DXT2 and DXT4 are the premultiplied-alpha spellings of DXT3 and DXT5, which a DX9 file states
+            // only in its FourCC
+            const bool premultiplied = dds.alpha_mode == DDSFile::ALPHA_MODE_PREMULTIPLIED ||
+                                       dds.compression == DDSFile::Compression::BC2_DXT2 ||
+                                       dds.compression == DDSFile::Compression::BC3_DXT4;
+            const int  num_ch    = (int)image->channels.size();
+            const bool has_alpha = num_ch >= 4 || num_ch == 2;
+            // a DX9 header has no misc_flags2, so outside DXT2/DXT4 nothing states the kind
+            const bool assumed = has_alpha && !premultiplied && dds.alpha_mode == DDSFile::ALPHA_MODE_UNKNOWN;
+            image->set_transparency(
+                has_alpha ? (premultiplied ? TransparencyType_PremultipliedLinear : TransparencyType_Straight)
+                          : TransparencyType_None,
+                transparency_override_of(opts), assumed);
+
             // sRGB to linear for uncompressed sRGB formats
             if (dds.is_sRGB())
             {
                 spdlog::info("Converting sRGB to linear for uncompressed image.");
+
+                // color premultiplied after encoding has to be divided out across the conversion; the
+                // channels are planar here, so alpha is addressed directly. See alpha.h.
+                const Channel *alpha =
+                    image->transparency == TransparencyType_PremultipliedNonLinear && (num_ch >= 4 || num_ch == 2)
+                        ? &image->channels[num_ch - 1]
+                        : nullptr;
                 for (int c = 0; c < std::min(3, dds.num_channels); ++c)
-                    image->channels[c].apply([](float v, int, int) { return sRGB_to_linear(v); });
+                    image->channels[c].apply(
+                        [alpha](float v, int x, int y)
+                        {
+                            if (!alpha)
+                                return sRGB_to_linear(v);
+
+                            const float a = (*alpha)(x, y);
+                            return a == 0.f ? sRGB_to_linear(v) : a * sRGB_to_linear(v / a);
+                        });
             }
 
             // rename the channels according to the format type
@@ -715,11 +778,6 @@ vector<ImagePtr> load_dds_image(istream &is, string_view filename, const ImageLo
             image->filename = filename;
             if (image->partname.empty())
                 image->partname = dds.array_size() > 1 ? cubemap_face_names[p % 6] : "";
-            image->alpha_type =
-                image->channels.size() >= 4 || image->channels.size() == 2
-                    ? (dds.alpha_mode == DDSFile::ALPHA_MODE_PREMULTIPLIED ? AlphaType_PremultipliedLinear
-                                                                           : AlphaType_Straight)
-                    : AlphaType_None;
             image->metadata["loader"] = "smalldds";
             image->metadata["pixel format"] =
                 dds.bitmasked ? header["bitmask_string"]["string"].get<string>()

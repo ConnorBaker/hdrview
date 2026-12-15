@@ -10,7 +10,7 @@
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 
-#ifdef ASSETS_LOCATION
+#if defined(ASSETS_LOCATION) || defined(HDRVIEW_BUILD_TREE_ASSETS_DIR)
 #include <hello_imgui/hello_imgui_assets.h>
 #endif
 
@@ -60,13 +60,22 @@ int main(int argc, char **argv)
 #ifdef ASSETS_LOCATION
     HelloImGui::SetAssetsFolder(ASSETS_LOCATION);
 #endif
+#ifdef HDRVIEW_BUILD_TREE_ASSETS_DIR
+    // Fallback for a freshly built, uninstalled binary; see HDRVIEW_BUILD_TREE_ASSETS_DIR's
+    // definition in CMakeLists.txt for why this is needed on non-MSVC multi-config builds.
+    HelloImGui::AddAssetsSearchPath(HDRVIEW_BUILD_TREE_ASSETS_DIR);
+#endif
 
-    constexpr spdlog::level::level_enum default_verbosity = spdlog::level::info;
-    int                                 verbosity         = default_verbosity;
-
+    std::optional<int>   verbosity;
     std::optional<float> exposure, gamma;
     std::optional<bool>  dither, force_sdr, apple_keys;
+    bool                 reset_settings = false;
     string               url;
+
+#if HDRVIEW_ENABLE_IPC
+    bool listen   = false;
+    int  ipc_port = k_default_ipc_port;
+#endif
 
     vector<string> in_files;
 
@@ -102,6 +111,22 @@ is freely available under a 3-clause BSD license.
         app.add_flag("--sdr", force_sdr, "Force standard dynamic range (8-bit per channel) display.")
             ->group("Tone mapping and display");
 
+#if HDRVIEW_ENABLE_IPC
+        app.add_flag("--listen", listen,
+                     R"(Start listening for live image updates from a renderer, over
+the same protocol tev uses. Only accepts connections from this
+machine. Can also be turned on from the Watched Folders panel.)")
+            ->group("Live updates");
+
+        app.add_option("--ipc-port", ipc_port,
+                       R"(Port to listen on for live image updates. The default is what
+tev uses, so existing clients need no changes; change it to run
+HDRView and tev at the same time.)")
+            ->capture_default_str()
+            ->check(CLI::Range(1, 65535))
+            ->group("Live updates");
+#endif
+
         app.add_option("-v,--verbosity", verbosity,
                        R"(Set verbosity threshold T with lower values meaning more
 verbose and higher values removing low-priority messages.
@@ -114,9 +139,13 @@ severities are:
     err      = 4
     critical = 5
     off      = 6
-The default is 2 (info).)")
+The default is the saved threshold, or else 2 (info).)")
             ->check(CLI::Range(0, 6))
             ->option_text("INT in [0-6]")
+            ->group("Misc");
+
+        app.add_flag("--reset-settings", reset_settings,
+                     "Start from the default settings, deleting the saved ones.")
             ->group("Misc");
 
         app.add_flag("--apple-keys,--non-apple-keys{false}", apple_keys,
@@ -154,8 +183,8 @@ until another channel selector is encountered.)")
         CLI11_PARSE(app, argc, argv);
 #endif
 
-        spdlog::default_logger()->sinks().front()->set_level(spdlog::level::level_enum(verbosity));
-        ImGui::GlobalSpdLogWindow().sink()->set_level(spdlog::level::level_enum(verbosity));
+        // the saved threshold takes over once the settings load, unless the command line names one
+        ImGui::SetLogVerbosity(spdlog::level::level_enum(verbosity.value_or(ImGui::DefaultLogVerbosity)));
 
         if (argc > 1)
         {
@@ -171,7 +200,9 @@ until another channel selector is encountered.)")
             spdlog::debug("Launching HDRView with no command line arguments.");
 
         spdlog::info("Welcome to HDRView!");
-        spdlog::info("Verbosity threshold set to level {:d}.", verbosity);
+        // Log the same string --version reports: bug reports usually arrive as a copy of this output.
+        spdlog::info("{}", version_string);
+        spdlog::info("Verbosity threshold set to level {:d}.", int(ImGui::LogVerbosity()));
 
 #ifdef ASSETS_LOCATION
         spdlog::info("ASSETS_LOCATION = '{}'", ASSETS_LOCATION);
@@ -193,9 +224,18 @@ until another channel selector is encountered.)")
         if (apple_keys.has_value())
             spdlog::info("Turning Apple-style keyboard behavior {}.", *apple_keys ? "ON" : "OFF");
 
-        init_hdrview(exposure, gamma, dither, force_sdr, apple_keys, in_files);
+        init_hdrview(exposure, gamma, dither, force_sdr, apple_keys, verbosity, in_files);
+
+#if HDRVIEW_ENABLE_IPC
+        hdrview()->ipc_port() = uint16_t(ipc_port);
+        // Failing to bind is reported and left at that: a taken port is no reason to refuse to show the
+        // images the user asked for.
+        if (listen)
+            hdrview()->start_ipc_listening(uint16_t(ipc_port));
+#endif
+
         hdrview()->load_url(url);
-        hdrview()->run();
+        hdrview()->run(reset_settings);
     }
     // Exceptions will only be thrown upon failed logger or sink construction (not during logging)
     catch (const spdlog::spdlog_ex &e)
