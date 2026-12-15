@@ -1,5 +1,7 @@
 #include "app.h"
 
+#include <algorithm>
+
 #include "colormap.h"
 #include "fonts.h"
 #include "image.h"
@@ -16,6 +18,7 @@
 #include <OpenEXRConfig.h>
 
 #include "imageio/heif.h"
+#include "imageio/j2k.h"
 #include "imageio/jpg.h"
 #include "imageio/jxl.h"
 #include "imageio/png.h"
@@ -37,175 +40,175 @@
 using namespace std;
 using namespace HelloImGui;
 
-void HDRViewApp::pixel_color_widget(const int2 &pixel, int &color_mode, int which_image, bool allow_copy,
-                                    float width) const
+void HDRViewApp::pixel_color_widget(const int2 &pixel, int &color_mode, int which_image, bool allow_copy, float width,
+                                    const string &trailing_label, const std::function<void()> &extra_popup_items) const
 {
-    float4   color32         = pixel_value(pixel, true, which_image);
-    float4   displayed_color = linear_to_sRGB(pixel_value(pixel, false, which_image));
-    uint32_t hex             = color_f128_to_u32(color_u32_to_f128(color_f128_to_u32(displayed_color)));
-    int4     ldr_color       = int4{float4{color_u32_to_f128(hex)} * 255.f};
-    bool3    inside          = {false, false, false};
+    // Shares ImGui::ChannelValuesRow with Image::draw_channel_stats(). Pixel rows offer the full mode set:
+    // a "displayed color" is well-defined for any channel selection here, since rgba_pixel() reconstructs
+    // per group before tonemapping.
+    float4 raw           = pixel_value(pixel, true, which_image);
+    float4 displayed     = linear_to_sRGB(pixel_value(pixel, false, which_image));
+    float  exposure_gain = powf(2.f, m_exposure_live);
 
-    float start_x = ImGui::GetCursorPosX();
-
-    int    components       = 4;
-    string channel_names[4] = {"R", "G", "B", "A"};
-    if (which_image != 2)
+    int  components  = 4;
+    bool show_swatch = true;
+    bool inside      = false;
+    if (which_image == 0)
     {
-        ConstImagePtr img;
-        ChannelGroup  group;
-        if (which_image == 0)
-        {
-            if (!current_image())
-                return;
-            img        = current_image();
-            components = color_mode == 0 ? img->groups[img->selected_group].num_channels : 4;
-            group      = img->groups[img->selected_group];
-            inside[0]  = img->contains(pixel);
-        }
-        else if (which_image == 1)
-        {
-            if (!reference_image())
-                return;
-            img        = reference_image();
-            components = color_mode == 0 ? img->groups[img->reference_group].num_channels : 4;
-            group      = img->groups[img->reference_group];
-            inside[1]  = img->contains(pixel);
-        }
-
-        if (color_mode == 0)
-            for (int c = 0; c < components; ++c)
-                channel_names[c] = Channel::tail(img->channels[group.channels[c]].name);
+        if (!current_image())
+            return;
+        auto &group = current_image()->groups[current_image()->selected_group];
+        components  = group.num_channels;
+        show_swatch = group_is_rgb(group.type);
+        inside      = current_image()->contains(pixel);
     }
-    inside[2] = inside[0] || inside[1];
-
-    ImGuiColorEditFlags color_flags = ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_AlphaPreviewHalf;
-    if (ImGui::ColorButton("colorbutton", displayed_color, color_flags))
-        ImGui::OpenPopup("dropdown");
-    ImGui::SetItemTooltip("Click to change value format%s", allow_copy ? " or copy to clipboard." : ".");
-
-    // ImGui::PushFont(sans_font);
-    if (ImGui::BeginPopup("dropdown"))
+    else if (which_image == 1)
     {
-        if (allow_copy && ImGui::Selectable("Copy to clipboard"))
+        // Unlike Current, this doesn't early-return when absent: the row stays visible, just disabled --
+        // a null reference_image() already makes `inside` false below, as an out-of-bounds pixel does.
+        if (reference_image())
         {
-            string buf;
-            if (color_mode == 0)
-            {
-                if (components == 4)
-                    buf = fmt::format("({:g}, {:g}, {:g}, {:g})", color32.x, color32.y, color32.z, color32.w);
-                else if (components == 3)
-                    buf = fmt::format("({:g}, {:g}, {:g})", color32.x, color32.y, color32.z);
-                else if (components == 2)
-                    buf = fmt::format("({:g}, {:g})", color32.x, color32.y);
-                else
-                    buf = fmt::format("{:g}", color32.x);
-            }
-            else if (color_mode == 1)
-                buf = fmt::format("({:g}, {:g}, {:g}, {:g})", displayed_color.x, displayed_color.y, displayed_color.z,
-                                  displayed_color.w);
-            else if (color_mode == 2)
-                buf = fmt::format("({:d}, {:d}, {:d}, {:d})", ldr_color.x, ldr_color.y, ldr_color.z, ldr_color.w);
-            else if (color_mode == 3)
-                buf = fmt::format("#{:02X}{:02X}{:02X}{:02X}", ldr_color.x, ldr_color.y, ldr_color.z, ldr_color.w);
-            ImGui::SetClipboardText(buf.c_str());
+            auto &group = reference_image()->groups[reference_image()->active_group_index(Target_Secondary)];
+            components  = group.num_channels;
+            show_swatch = group_is_rgb(group.type);
+            inside      = reference_image()->contains(pixel);
         }
-        ImGui::SeparatorText("Display as:");
-        if (ImGui::Selectable("Raw values", color_mode == 0))
-            color_mode = 0;
-        if (ImGui::Selectable("Displayed color (32-bit)", color_mode == 1))
-            color_mode = 1;
-        if (ImGui::Selectable("Displayed color (8-bit)", color_mode == 2))
-            color_mode = 2;
-        if (ImGui::Selectable("Displayed color (hex)", color_mode == 3))
-            color_mode = 3;
-
-        ImGui::EndPopup();
+        else
+            show_swatch = false;
     }
+    else
+        // Composite is always the 4-channel blended visualization buffer, whatever the current image's
+        // channel groups are.
+        inside = (current_image() && current_image()->contains(pixel)) ||
+                 (reference_image() && reference_image()->contains(pixel));
 
-    ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
-
-    float w_full = (width == 0.f) ? ImGui::GetContentRegionAvail().x : width - (ImGui::GetCursorPosX() - start_x);
-    // width available to all items (without spacing)
-    float w_items    = w_full - ImGui::GetStyle().ItemInnerSpacing.x * (components - 1);
-    float prev_split = w_items;
-    // distributes the available width without jitter during resize
-    auto set_item_width = [&prev_split, w_items, components](int c)
-    {
-        float next_split = ImMax(IM_TRUNC(w_items * (components - 1 - c) / components), 1.f);
-        ImGui::SetNextItemWidth(ImMax(prev_split - next_split, 1.0f));
-        prev_split = next_split;
-    };
-
-    ImGui::BeginDisabled(!inside[which_image]);
-    ImGui::BeginGroup();
-    if (color_mode == 0)
-    {
-        for (int c = 0; c < components; ++c)
-        {
-            if (c > 0)
-                ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
-
-            set_item_width(c);
-            ImGui::InputFloat(fmt::format("##component {}", c).c_str(), &color32[c], 0.f, 0.f,
-                              fmt::format("{}: %g", channel_names[c]).c_str(), ImGuiInputTextFlags_ReadOnly);
-        }
-    }
-    else if (color_mode == 1)
-    {
-        for (int c = 0; c < components; ++c)
-        {
-            if (c > 0)
-                ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
-
-            set_item_width(c);
-            ImGui::InputFloat(fmt::format("##component {}", c).c_str(), &displayed_color[c], 0.f, 0.f,
-                              fmt::format("{}: %g", channel_names[c]).c_str(), ImGuiInputTextFlags_ReadOnly);
-        }
-    }
-    else if (color_mode == 2)
-    {
-        for (int c = 0; c < components; ++c)
-        {
-            if (c > 0)
-                ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
-
-            set_item_width(c);
-            ImGui::InputScalarN(fmt::format("##component {}", c).c_str(), ImGuiDataType_S32, &ldr_color[c], 1, nullptr,
-                                nullptr, fmt::format("{}: %d", channel_names[c]).c_str(), ImGuiInputTextFlags_ReadOnly);
-        }
-    }
-    else if (color_mode == 3)
-    {
-        ImGui::SetNextItemWidth(IM_TRUNC(w_full));
-        ImGui::InputScalar("##hex color", ImGuiDataType_S32, &hex, nullptr, nullptr, "#%08X",
-                           ImGuiInputTextFlags_ReadOnly);
-    }
-    ImGui::EndGroup();
-    ImGui::EndDisabled();
+    // content_disabled, not an outer BeginDisabled: the row's popup (mode switching, copy) stays clickable
+    // when the sample itself is meaningless, and only the displayed values gray out.
+    ImGui::ChannelValuesRow(fmt::format("##pixel_color_{}", which_image).c_str(), &raw.x, &displayed.x, components,
+                            ImGuiDataType_Float, "%g", exposure_gain, &color_mode, ImGui::ChannelDisplayMode_AllMask,
+                            allow_copy, show_swatch, ImVec4{displayed.x, displayed.y, displayed.z, displayed.w},
+                            trailing_label, width, /*content_disabled=*/!inside, /*show_color_markers=*/false,
+                            extra_popup_items);
 }
 
 void HDRViewApp::draw_status_bar()
 {
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, 0));
+    // HelloImGui applies the theme's default WindowPadding.y (8px, see theme.cpp) to this window before this
+    // callback runs, so set the starting cursor position from our own top margin.
+    const float top_margin = HelloImGui::EmSize(0.25f);
+
+    const float item_spacing = ImGui::GetStyle().ItemSpacing.x;
+    float       badge_x, reserved_w; // set inside the badge block below, used by the zones that follow it
+
+    auto fpy = ImGui::GetStyle().FramePadding.y;
+    ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, 1.f);
+    ImGui::SetCursorPosY(top_margin + fpy);
+    {
+        // drawn first so it sits at a fixed position at the far left, whatever transient content follows
+        auto badge      = ImGui::GlobalSpdLogWindow().badge_state();
+        bool has_unseen = badge.count > 0;
+        // Only warnings and above are surfaced in the bar itself; quieter activity still counts towards the
+        // tooltip and the click's scroll target.
+        bool show_badge  = has_unseen && badge.level >= spdlog::level::warn;
+        bool log_visible = m_log_window && m_log_window->isVisible;
+
+        // the leading icon identifies this as "the log" (matching the Log window's menu-bar toggle icon) and
+        // is always an active button; only the message that follows is colored and iconed by severity
+        const string open_icon  = ICON_MY_LOG_WINDOW;
+        const ImU32  open_color = ImGui::GetColorU32(ImGuiCol_Text);
+
+        const float inner_spacing = ImGui::GetStyle().ItemInnerSpacing.x;
+        const float max_msg_w     = EmSize(15.f);
+
+        string message;
+        ImU32  msg_color = 0;
+        if (show_badge)
+        {
+            msg_color = ImGui::GlobalSpdLogWindow().get_level_color(badge.level);
+
+            // truncated against its own fixed budget, not the space remaining on the line, so the message's
+            // width depends only on the badge's own state
+            string shown = badge.message;
+            string ellipsis;
+            while (!shown.empty() && ImGui::CalcTextSize((shown + ellipsis).c_str()).x > max_msg_w)
+            {
+                shown.pop_back();
+                ellipsis = "...";
+            }
+            message = fmt::format("{} {}{}", ImGui::LogLevelIcon(badge.level), badge.count,
+                                  shown.empty() ? "" : (" " + shown + ellipsis));
+        }
+
+        // laid out and drawn manually: the leading icon and the message need different colors within one
+        // clickable region
+        const ImVec2 open_size = ImGui::CalcTextSize(open_icon.c_str());
+        const ImVec2 msg_size  = show_badge ? ImGui::CalcTextSize(message.c_str()) : ImVec2(0.f, 0.f);
+        const ImVec2 btn_size(open_size.x + (show_badge ? inner_spacing + msg_size.x : 0.f) +
+                                  2 * ImGui::GetStyle().FramePadding.x,
+                              ImGui::GetFrameHeight());
+
+        // reserve room for the worst case -- an icon-prefixed count plus a full-width message -- so whatever
+        // follows always lands at the same x as the badge's state changes
+        badge_x    = ImGui::GetCursorPosX();
+        reserved_w = open_size.x + inner_spacing + ImGui::CalcTextSize(ICON_MY_LOG_LEVEL_ERROR " 999").x + max_msg_w +
+                     2 * ImGui::GetStyle().FramePadding.x;
+
+        bool clicked = ImGui::FlatButton("##log_badge", log_visible, btn_size);
+
+        ImVec2       btn_min = ImGui::GetItemRectMin();
+        const float2 left    = {btn_min.x + ImGui::GetStyle().FramePadding.x,
+                                (btn_min.y + ImGui::GetItemRectMax().y) * 0.5f};
+        ImGui::AddTextAligned(ImGui::GetWindowDrawList(), left, open_color, open_icon, {0.f, 0.5f});
+        if (show_badge)
+            ImGui::AddTextAligned(ImGui::GetWindowDrawList(), left + float2{open_size.x + inner_spacing, 0.f},
+                                  msg_color, message, {0.f, 0.5f});
+
+        ImGui::Tooltip(has_unseen ? fmt::format("{} unseen log message{}. Click to view in the Log window.",
+                                                badge.count, badge.count > 1 ? "s" : "")
+                                        .c_str()
+                                  : "No new log messages. Click to open the Log window.");
+
+        if (clicked && m_log_window)
+        {
+            if (log_visible)
+                m_log_window->isVisible = false;
+            else
+            {
+                m_log_window->isVisible              = true;
+                m_log_window->focusWindowAtNextFrame = true;
+                if (has_unseen)
+                    ImGui::GlobalSpdLogWindow().scroll_to(badge.seq);
+            }
+        }
+
+        ImGui::SameLine(badge_x + reserved_w);
+    }
+
+    // fixed zone right after the badge, reserved whether or not a progress bar is active
+    const float progress_w = EmSize(15.f);
+    const float progress_x = badge_x + reserved_w + item_spacing;
+
     if (auto num = m_image_loader.num_pending_images())
     {
-        // ImGui::PushFont(m_sans_regular, 8.f);
-        ImGui::ProgressBar(-1.0f * (float)ImGui::GetTime(), EmToVec2(15.f, 0.f),
+        ImGui::SetCursorPosX(progress_x);
+        ImGui::ProgressBar(-1.0f * (float)ImGui::GetTime(), ImVec2(progress_w, 0.f),
                            fmt::format("Loading {} image{}", num, num > 1 ? "s" : "").c_str());
-        ImGui::SameLine();
-        // ImGui::PopFont();
     }
     else if (m_remaining_download > 0)
     {
+        ImGui::SetCursorPosX(progress_x);
         ImGui::ScopedFont f{nullptr, 4.0f};
-        ImGui::ProgressBar((100 - m_remaining_download) / 100.f, EmToVec2(15.f, 0.f), "Downloading image");
-        ImGui::SameLine();
+        ImGui::ProgressBar((100 - m_remaining_download) / 100.f, ImVec2(progress_w, 0.f), "Downloading image");
     }
 
-    float x = ImGui::GetCursorPosX() + ImGui::GetStyle().ItemSpacing.x;
+    // fixed zone right after the progress bar; drawn only if it fits before the right-aligned zone below,
+    // which it would otherwise overlap on a narrow window
+    const float hover_x = progress_x + progress_w + item_spacing;
 
-    auto sized_text = [&](float em_size, const string &text, float align = 1.f)
+    // right-aligned zone: zoom info, plus (if shown) the idling checkbox and FPS counter
+    const float right_zone_x = ImGui::GetIO().DisplaySize.x - EmSize(11.f) - (m_show_FPS ? EmSize(14.f) : EmSize(0.f));
+
+    auto sized_text = [&](float &x, float em_size, const string &text, float align = 1.f)
     {
         float item_width = EmSize(em_size);
         float text_width = ImGui::CalcTextSize(text.c_str()).x;
@@ -217,54 +220,99 @@ void HDRViewApp::draw_status_bar()
         x += item_width + spacing;
     };
 
-    if (auto img = current_image())
+    if (current_image())
     {
-        auto &io          = ImGui::GetIO();
-        auto  ref         = reference_image();
-        bool  in_viewport = vp_pos_in_viewport(vp_pos_at_app_pos(io.MousePos));
+        // sized_text() right-aligns the zoom text within its reserved EmSize(10.f) column, so the boundary
+        // the hover info must clear is the text's visual start, not the column's (right_zone_x)
+        float  real_zoom     = m_zoom * pixel_ratio();
+        int    numer         = (real_zoom < 1.0f) ? 1 : (int)round(real_zoom);
+        int    denom         = (real_zoom < 1.0f) ? (int)round(1.0f / real_zoom) : 1;
+        string zoom_str      = fmt::format("{:7.2f}% ({:d}:{:d})", real_zoom * 100, numer, denom);
+        float  zoom_visual_x = right_zone_x + EmSize(10.f) - ImGui::CalcTextSize(zoom_str.c_str()).x;
 
-        auto hovered_pixel = int2{pixel_at_app_pos(io.MousePos)};
-
-        float4 top   = img->raw_pixel(hovered_pixel);
-        float4 pixel = top;
-        if (ref && ref->data_window.contains(hovered_pixel))
+        // Just left of the zoom, a button for each axis the view mirrors, which the image itself does not, so a
+        // mirrored view is not taken for flipped pixels; clicking one stops mirroring that axis.
+        struct Mirror
         {
-            float4 bottom = ref->raw_pixel(hovered_pixel);
-            // blend with reference image if available
-            pixel = float4{blend(top.x, bottom.x, m_blend_mode), blend(top.y, bottom.y, m_blend_mode),
-                           blend(top.z, bottom.z, m_blend_mode), blend(top.w, bottom.w, m_blend_mode)};
+            bool       &on;
+            const char *icon, *tooltip;
+        };
+        const Mirror mirrors[] = {
+            {m_flip.x, ICON_MY_MIRROR_VIEW_HORIZ,
+             "The view is mirrored horizontally; the image itself is not. Click to stop mirroring."},
+            {m_flip.y, ICON_MY_MIRROR_VIEW_VERT,
+             "The view is mirrored vertically; the image itself is not. Click to stop mirroring."}};
+        for (int i = 1; i >= 0; --i)
+            if (mirrors[i].on)
+            {
+                const float2 size =
+                    float2{ImGui::CalcTextSize(mirrors[i].icon)} + 2.f * float2{ImGui::GetStyle().FramePadding};
+                zoom_visual_x -= size.x + item_spacing;
+                ImGui::SameLine(zoom_visual_x);
+                ImGui::PushID(i);
+                if (ImGui::FlatButton(mirrors[i].icon, true, size))
+                    mirrors[i].on = false;
+                ImGui::PopID();
+                ImGui::Tooltip(mirrors[i].tooltip);
+            }
+
+        const float drag_size = EmSize(5.f);
+        const float inner_sp  = ImGui::GetStyle().ItemInnerSpacing.x;
+        // width the color row is given below; also part of the fit test, so the zone is only drawn when
+        // coordinates, "=" and color row together clear the right-aligned zoom text
+        const float color_w = EmSize(18.f);
+        const float hover_w = 2.f * drag_size + 2.f * inner_sp + EmSize(0.5f) + inner_sp + color_w;
+
+        // last_hovered_pixel() freezes at the last real hover, so the color widget below stays reachable
+        // while the cursor travels to it
+        if (hover_x + hover_w + item_spacing <= zoom_visual_x)
+        {
+            if (auto hp = last_hovered_pixel())
+            {
+                auto hovered_pixel = *hp;
+
+                ImGui::SameLine(hover_x);
+                // ReadOnly blocks only keyboard entry, not DragInt's drag gesture, and these coordinates
+                // track the live hover position.
+                ImGui::BeginDisabled();
+                ImGui::SetNextItemWidth(drag_size);
+                ImGui::DragInt("##pixel x coordinates", &hovered_pixel.x, 1.f, 0, 0, "X: %d",
+                               ImGuiInputTextFlags_ReadOnly);
+                ImGui::SameLine(0.f, inner_sp);
+                ImGui::SetNextItemWidth(drag_size);
+                ImGui::DragInt("##pixel y coordinates", &hovered_pixel.y, 1.f, 0, 0, "Y: %d",
+                               ImGuiInputTextFlags_ReadOnly);
+                ImGui::EndDisabled();
+
+                float x = hover_x + 2.f * drag_size + 2.f * inner_sp;
+                sized_text(x, 0.5f, "=", 0.5f);
+
+                // Which pixel this reports goes in the popup the numbers already open for their format.
+                // See m_status_pixel_target.
+                static const char *target_names[] = {"Current", "Reference", "Composite"};
+                auto               choose_target  = [this]
+                {
+                    ImGui::SeparatorText("Show:");
+                    for (int t = 0; t < IM_ARRAYSIZE(target_names); ++t)
+                    {
+                        ImGui::BeginDisabled(t == 1 && !reference_image());
+                        if (ImGui::Selectable(target_names[t], m_status_pixel_target == t))
+                            m_status_pixel_target = t;
+                        ImGui::EndDisabled();
+                    }
+                };
+
+                ImGui::PushID("status pixel");
+                ImGui::SameLine(x);
+                pixel_color_widget(hovered_pixel, m_status_color_mode, m_status_pixel_target, false, color_w, {},
+                                   choose_target);
+
+                ImGui::PopID();
+            }
         }
 
-        ImGui::BeginDisabled(!in_viewport);
-        ImGui::SameLine();
-        auto  fpy       = ImGui::GetStyle().FramePadding.y;
-        float drag_size = EmSize(5.f);
-        ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, 0.f);
-        auto y = ImGui::GetCursorPosY();
-        ImGui::SetCursorPosY(y + fpy);
-        ImGui::SetNextItemWidth(drag_size);
-        ImGui::DragInt("##pixel x coordinates", &hovered_pixel.x, 1.f, 0, 0, "X: %d", ImGuiInputTextFlags_ReadOnly);
-        ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
-        ImGui::SetCursorPosY(y + fpy);
-        ImGui::SetNextItemWidth(drag_size);
-        ImGui::DragInt("##pixel y coordinates", &hovered_pixel.y, 1.f, 0, 0, "Y: %d", ImGuiInputTextFlags_ReadOnly);
-        ImGui::PopStyleVar();
-        ImGui::EndDisabled();
-
-        x += 2.f * drag_size + 2.f * ImGui::GetStyle().ItemInnerSpacing.x;
-
-        sized_text(0.5f, "=", 0.5f);
-
-        ImGui::PushID("Current");
-        ImGui::SameLine(x);
-        pixel_color_widget(hovered_pixel, m_status_color_mode, 2, false, EmSize(25.f));
-        ImGui::PopID();
-
-        float real_zoom = m_zoom * pixel_ratio();
-        int   numer     = (real_zoom < 1.0f) ? 1 : (int)round(real_zoom);
-        int   denom     = (real_zoom < 1.0f) ? (int)round(1.0f / real_zoom) : 1;
-        x               = ImGui::GetIO().DisplaySize.x - EmSize(11.f) - (m_show_FPS ? EmSize(14.f) : EmSize(0.f));
-        sized_text(10.f, fmt::format("{:7.2f}% ({:d}:{:d})", real_zoom * 100, numer, denom));
+        float zoom_x = right_zone_x;
+        sized_text(zoom_x, 10.f, zoom_str);
     }
 
     if (m_show_FPS)
@@ -275,7 +323,6 @@ void HDRViewApp::draw_status_bar()
         ImGui::AlignTextToFramePadding();
         ImGui::Text("FPS: %.1f%s", FrameRate(), m_params.fpsIdling.isIdling ? " (Idling)" : "");
     }
-
     ImGui::PopStyleVar();
 }
 
@@ -284,9 +331,11 @@ void HDRViewApp::draw_menus()
     if (ImGui::BeginMenu("File"))
     {
         MenuItem(action("Open image..."));
+        MenuItem(action("From clipboard"));
         MenuItem(action("Image loading options..."));
 #if defined(__EMSCRIPTEN__)
         MenuItem(action("Open URL..."));
+        MenuItem(action("Load session bundle..."));
 #else
 
         // // ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, 0));
@@ -318,7 +367,7 @@ void HDRViewApp::draw_menus()
             {
                 if (ImGui::MenuItem(fmt::format("{}##File{}", *f, i).c_str()))
                 {
-                    m_image_loader.load_recent_file(i);
+                    load_images({m_image_loader.recent_file(i)});
                     break;
                 }
             }
@@ -332,11 +381,23 @@ void HDRViewApp::draw_menus()
         ImGui::EndDisabled();
 
         MenuItem(action("Add watched folder..."));
+#endif
 
         ImGui::Separator();
 
+        // Reloading is offered on the web too, where it re-downloads a URL-loaded image; the actions
+        // disable themselves for anything the browser handed over as bytes.
         MenuItem(action("Reload image"));
         MenuItem(action("Reload all images"));
+
+        ImGui::Separator();
+
+        // Named for what it will do, since with a selection in force it copies just that. The "###" fixes
+        // the item's id the way Undo's does below, so the label can change without the id moving with it.
+        MenuItem(action("Duplicate image"), m_roi.has_volume() ? string{"Duplicate selection###Duplicate image"}
+                                                               : string{"Duplicate image###Duplicate image"});
+
+#if !defined(__EMSCRIPTEN__)
         MenuItem(action("Watch for changes"));
 
         ImGui::Separator();
@@ -346,6 +407,15 @@ void HDRViewApp::draw_menus()
         ImGui::Separator();
 
         MenuItem(action("Save as..."));
+        MenuItem(action("Export rendition..."));
+
+#if !defined(__EMSCRIPTEN__)
+        ImGui::Separator();
+
+        MenuItem(action("Save session..."));
+        MenuItem(action("Load session..."));
+        MenuItem(action("Export session bundle..."));
+#endif
 
         ImGui::Separator();
 
@@ -355,6 +425,74 @@ void HDRViewApp::draw_menus()
         ImGui::Separator();
 
         MenuItem(action("Quit"));
+
+        ImGui::EndMenu();
+    }
+
+    if (ImGui::BeginMenu("Edit"))
+    {
+        // Undo/Redo name the edit they would reverse or reapply; the Action keeps its own name, which is
+        // what the registry and the command palette key on.
+        auto img = current_image();
+
+        // "###Undo" fixes the item's ImGui id to the part after it, so the visible half can name the edit
+        // without the id moving with it and losing the item's hover and keyboard-navigation state.
+        MenuItem(action("Undo"), action("Undo").enabled()
+                                     ? fmt::format("Undo {}###Undo", img->history.undo_name())
+                                     : string{"Undo###Undo"});
+        MenuItem(action("Redo"), action("Redo").enabled()
+                                     ? fmt::format("Redo {}###Redo", img->history.redo_name())
+                                     : string{"Redo###Redo"});
+
+        ImGui::SeparatorText("Clipboard");
+
+        MenuItem(action("Cut"));
+        MenuItem(action("Copy"));
+        MenuItem(action("Copy as SDR"));
+        MenuItem(action("Paste"));
+        MenuItem(action("Seamless paste..."));
+
+        ImGui::SeparatorText("Selection");
+
+        MenuItem(action("Select all"));
+        MenuItem(action("Deselect"));
+
+        // the rest in submenus, which keep the menu short enough to take in
+        ImGui::SeparatorText("Filters");
+
+        for (const auto &submenu : edit_submenus())
+            if (ImGui::BeginMenu(submenu.title))
+            {
+                for (const char *name : submenu.commands)
+                    if (std::string_view{name} == "Delete channel group")
+                        MenuItem(action(name), delete_channels_label(img, target_groups(img)));
+                    else
+                        MenuItem(action(name));
+                ImGui::EndMenu();
+            }
+
+        ImGui::Separator();
+
+        if (ImGui::BeginMenu("Apply to"))
+        {
+            const bool matters = can_edit(img) && scope_matters(img);
+
+            for (int i = 0; i < EditSubject::Scope_COUNT; ++i)
+                if (ImGui::MenuItem(edit_scope_name(i), nullptr, m_edit_subject.scope == i))
+                    m_edit_subject.scope = EditSubject::Scope(i);
+
+            if (!matters && img)
+                ImGui::Tooltip("This image has a single channel group, so all three choices cover the same "
+                               "channels.");
+
+            ImGui::Separator();
+
+            ImGui::MenuItem("Selection only", nullptr, &m_edit_subject.selection_only);
+            if (!m_roi.has_volume())
+                ImGui::Tooltip("There is no selection, so edits cover the whole image.");
+
+            ImGui::EndMenu();
+        }
 
         ImGui::EndMenu();
     }
@@ -371,8 +509,8 @@ void HDRViewApp::draw_menus()
         MenuItem(action("Auto fit data window"));
         MenuItem(action("Fit selection"));
         MenuItem(action("Auto fit selection"));
-        MenuItem(action("Flip horizontally"));
-        MenuItem(action("Flip vertically"));
+        MenuItem(action("Mirror view horizontally"));
+        MenuItem(action("Mirror view vertically"));
 
         ImGui::Separator();
 
@@ -395,8 +533,13 @@ void HDRViewApp::draw_menus()
         ImGui::Separator();
 
         MenuItem(action("Reset tonemapping"));
-        if (m_params.rendererBackendOptions.requestFloatBuffer)
+        if (supports_hdr())
             MenuItem(action("Clamp to LDR"));
+        if (m_tonemap == Tonemap_Gamma && ImGui::BeginMenu("Highlights"))
+        {
+            draw_highlight_settings();
+            ImGui::EndMenu();
+        }
         MenuItem(action("Dither"));
 
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, 0));
@@ -404,12 +547,29 @@ void HDRViewApp::draw_menus()
         ImGui::SameLine();
         ImGui::TextUnformatted("Clip warnings");
         ImGui::SameLine();
-        ImGui::Checkbox("##Draw clip warnings", &m_draw_clip_warnings);
-        ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
-        ImGui::BeginDisabled(!m_draw_clip_warnings);
-        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemInnerSpacing.x);
-        ImGui::DragFloatRange2("##Clip warnings", &m_clip_range.x, &m_clip_range.y, 0.01f, 0.f, 0.f, "min: %.01f",
-                               "max: %.01f");
+        // Each end's checkbox is followed by its own bound, so enabling one end never hands the user the
+        // other's draggable. The two bounds still can't cross.
+        const float inner_sp = ImGui::GetStyle().ItemInnerSpacing.x;
+        const float drag_w   = ImMax(
+            0.5f * (ImGui::GetContentRegionAvail().x - 2.f * ImGui::GetFrameHeight() - 4.f * inner_sp), EmSize(4.f));
+
+        ImGui::Checkbox("##Shadow clipping", &m_clip_warnings.x);
+        ImGui::SetItemTooltip("Zebra-stripe values below the low clip bound.");
+        ImGui::SameLine(0.f, inner_sp);
+        ImGui::BeginDisabled(!m_clip_warnings.x);
+        ImGui::SetNextItemWidth(drag_w);
+        if (ImGui::DragFloat("##Low clip bound", &m_clip_range.x, 0.01f, 0.f, 0.f, "min: %.3f"))
+            m_clip_range.x = std::min(m_clip_range.x, m_clip_range.y);
+        ImGui::EndDisabled();
+
+        ImGui::SameLine(0.f, inner_sp);
+        ImGui::Checkbox("##Highlight clipping", &m_clip_warnings.y);
+        ImGui::SetItemTooltip("Zebra-stripe values above the high clip bound.");
+        ImGui::SameLine(0.f, inner_sp);
+        ImGui::BeginDisabled(!m_clip_warnings.y);
+        ImGui::SetNextItemWidth(drag_w);
+        if (ImGui::DragFloat("##High clip bound", &m_clip_range.y, 0.01f, 0.f, 0.f, "max: %.3f"))
+            m_clip_range.y = std::max(m_clip_range.y, m_clip_range.x);
         ImGui::EndDisabled();
         ImGui::PopStyleVar();
         ImGui::EndMenu();
@@ -417,9 +577,7 @@ void HDRViewApp::draw_menus()
 
     if (ImGui::BeginMenu("Tools"))
     {
-        MenuItem(action("Pan and zoom"));
-        MenuItem(action("Rectangular select"));
-        MenuItem(action("Pixel/color inspector"));
+        for (int i = 0; i < MouseMode_COUNT; ++i) MenuItem(action(mouse_mode_action_name(i)));
 
         ImGui::EndMenu();
     }
@@ -431,6 +589,18 @@ void HDRViewApp::draw_menus()
         ImGui::Separator();
 
         MenuItem(action("Restore default layout"));
+
+        if (!m_params.alternativeDockingLayouts.empty() && ImGui::BeginMenuEx("Layout", ICON_MY_SHOW_ALL_WINDOWS))
+        {
+            auto current = HelloImGui::CurrentLayoutName();
+            if (ImGui::MenuItem(m_params.dockingParams.layoutName.c_str(), nullptr,
+                                current == m_params.dockingParams.layoutName))
+                HelloImGui::SwitchLayout(m_params.dockingParams.layoutName);
+            for (auto &layout : m_params.alternativeDockingLayouts)
+                if (ImGui::MenuItem(layout.layoutName.c_str(), nullptr, current == layout.layoutName))
+                    HelloImGui::SwitchLayout(layout.layoutName);
+            ImGui::EndMenu();
+        }
 
         ImGui::Separator();
 
@@ -453,6 +623,7 @@ void HDRViewApp::draw_menus()
         ImGui::Separator();
 
         MenuItem(action("Show top toolbar"));
+        MenuItem(action("Show tool palette"));
         MenuItem(action("Show status bar"));
         MenuItem(action("Show FPS in status bar"));
 
@@ -471,6 +642,10 @@ void HDRViewApp::draw_menus()
             ImGui::EndMenu();
         }
 
+        ImGui::Separator();
+
+        MenuItem(action("Reset settings..."));
+
         ImGui::EndMenu();
     }
 
@@ -484,21 +659,26 @@ void HDRViewApp::draw_menus()
         ImGui::EndMenu();
     }
 
-    auto  a      = action("Show Log window");
+    auto  a      = action("Show help");
     float text_w = ImGui::CalcTextSize(a.icon.c_str()).x;
 
-    auto pos_x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - 2.f * text_w -
-                 3.5f * ImGui::GetStyle().ItemSpacing.x + 0.5f * ImGui::GetStyle().WindowPadding.x - 2.f;
+    auto pos_x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - 1.f * text_w -
+                 2.0f * ImGui::GetStyle().ItemSpacing.x + ImGui::GetStyle().WindowPadding.x - 2.f;
     if (pos_x > ImGui::GetCursorPosX())
         ImGui::SetCursorPosX(pos_x);
 
     ImGui::MenuItem(a, false);
-    ImGui::MenuItem(action("Show help"), false);
 }
 
 void HDRViewApp::draw_top_toolbar()
 {
+    static constexpr float2 EXPOSURE_RANGE{-9.f, 9.f}, OFFSET_RANGE{-1.f, 1.f}, GAMMA_RANGE{0.02f, 9.f};
+
     auto img = current_image();
+
+    // the selected tool's settings, if it has any, replace the view's controls
+    if (ToolContext ctx = tool_context(); m_toolbox.current().draw_options(ctx))
+        return;
 
     ImGui::BeginGroup();
     ImGui::AlignTextToFramePadding();
@@ -507,7 +687,7 @@ void HDRViewApp::draw_top_toolbar()
     ImGui::PopFont();
     ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
     ImGui::SetNextItemWidth(EmSize(8));
-    ImGui::SliderFloat("##ExposureSlider", &m_exposure_live, -9.f, 9.f, "Exposure: %+5.2f");
+    ImGui::SliderFloat("##ExposureSlider", &m_exposure_live, EXPOSURE_RANGE[0], EXPOSURE_RANGE[1], "Exposure: %+5.2f");
     if (ImGui::IsItemDeactivatedAfterEdit())
         m_exposure = m_exposure_live;
     ImGui::EndGroup();
@@ -523,7 +703,7 @@ void HDRViewApp::draw_top_toolbar()
     ImGui::PopFont();
     ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
     ImGui::SetNextItemWidth(EmSize(6));
-    ImGui::SliderFloat("##OffsetSlider", &m_offset_live, -1.f, 1.f, "Offset: %+1.2f");
+    ImGui::SliderFloat("##OffsetSlider", &m_offset_live, OFFSET_RANGE[0], OFFSET_RANGE[1], "Offset: %+1.2f");
     if (ImGui::IsItemDeactivatedAfterEdit())
         m_offset = m_offset_live;
     ImGui::EndGroup();
@@ -573,16 +753,39 @@ void HDRViewApp::draw_top_toolbar()
     case Tonemap_Gamma:
     {
         ImGui::SetNextItemWidth(tonemap_width);
-        ImGui::SliderFloat("##GammaSlider", &m_gamma_live, 0.02f, 9.f, "Gamma: %5.3f");
+        ImGui::SliderFloat("##GammaSlider", &m_gamma_live, GAMMA_RANGE[0], GAMMA_RANGE[1], "Gamma: %5.3f");
         if (ImGui::IsItemDeactivatedAfterEdit())
             m_gamma = m_gamma_live;
         ImGui::SetItemTooltip("Set the exponent for gamma correction.");
+
+        // What happens to values above SDR white, behind one button whose icon says only whether the output
+        // reaches past SDR white. The colormaps never do, so only the gamma tonemap has the button.
+        ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
+        const bool sdr = m_clamp_to_LDR || (m_rolloff_settings.enabled && m_rolloff.ceiling < 0.05f);
+        // While the Highlights panel is open the button brings it forward; otherwise it is a combo, so it opens,
+        // lights up and closes as one, as the log panel's verbosity button does.
+        const char *icon = sdr ? ICON_MY_HDR_OFF : ICON_MY_HDR_ON;
+        if (m_highlights_window && m_highlights_window->isVisible)
+        {
+            if (ImGui::IconButton(fmt::format("{}##Highlights", icon).c_str()))
+                m_highlights_window->focusWindowAtNextFrame = true;
+            ImGui::Tooltip(fmt::format("Highlights: {}. Click to show the Highlights panel.", highlight_mode_name())
+                               .c_str());
+        }
+        else if (ImGui::BeginComboButton("##Highlights", icon))
+        {
+            draw_highlight_settings();
+            ImGui::EndCombo();
+        }
+        else
+            ImGui::Tooltip(fmt::format("Highlights: {}", highlight_mode_name()).c_str());
     }
     break;
     case Tonemap_FalseColor: [[fallthrough]];
     case Tonemap_PositiveNegative:
     {
-        ImGui::SetNextItemWidth(tonemap_width - ImGui::IconButtonSize().x - ImGui::GetStyle().ItemInnerSpacing.x);
+        // as wide as the gamma slider, so the buttons after it hold their place across the modes
+        ImGui::SetNextItemWidth(tonemap_width);
         ImGuiComboFlags combo_flags = ImGuiComboFlags_HeightLargest | ImGuiComboFlags_NoArrowButton;
 
         auto colormap = m_colormaps[m_colormap_index];
@@ -632,12 +835,6 @@ void HDRViewApp::draw_top_toolbar()
     }
 
     ImGui::SameLine();
-
-    if (m_params.rendererBackendOptions.requestFloatBuffer)
-    {
-        IconButton(action("Clamp to LDR"));
-        ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
-    }
 
     IconButton(action("Draw pixel grid"));
     ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
@@ -709,7 +906,8 @@ void HDRViewApp::draw_command_palette(bool &open)
                                        ImCmd::Prompt(m_image_loader.recent_files_short());
                                        ImCmd::SetNextCommandPaletteSearchBoxFocused();
                                    },
-                                   [this](int selected_option) { m_image_loader.load_recent_file(selected_option); },
+                                   [this](int selected_option)
+                                   { load_images({m_image_loader.recent_file(selected_option)}); },
                                    nullptr,
                                    nullptr,
                                    []() { open_recent_last_used = ++last_used; },
@@ -731,8 +929,7 @@ void HDRViewApp::draw_command_palette(bool &open)
                                },
                                [](int selected_option)
                                {
-                                   ImGui::GlobalSpdLogWindow().sink()->set_level(
-                                       spdlog::level::level_enum(selected_option));
+                                   ImGui::SetLogVerbosity(spdlog::level::level_enum(selected_option));
                                    spdlog::info("Setting verbosity threshold to level {:d}.", selected_option);
                                },
                                nullptr,
@@ -820,14 +1017,14 @@ void HDRViewApp::draw_command_palette(bool &open)
                      else
                      {
                          // Set predefined background mode
-                         m_bg_mode = (BackgroundMode_)clamp(selected_option, (int)BGMode_Black, (int)BGMode_COUNT - 1);
+                         m_bg_mode = clamp(selected_option, 0, BackgroundMode_COUNT - 1);
                      }
                  },
                  nullptr,
                  [this]()
                  {
                      // Only called when custom color is accepted
-                     m_bg_mode = BGMode_Custom_Color;
+                     m_bg_mode = BackgroundMode_Custom_Color;
                      spdlog::info("Background color set to: ({:.3f}, {:.3f}, {:.3f})", m_bg_color.x, m_bg_color.y,
                                   m_bg_color.z);
                  },
@@ -836,6 +1033,56 @@ void HDRViewApp::draw_command_palette(bool &open)
                  "",
                  nullptr,
                  set_background_last_used});
+
+#if HDRVIEW_ENABLE_IPC
+            // A two-step command for the port the image-update listener binds. PromptInt's buffer starts
+            // empty and nothing can seed it, so the port would have to be retyped; a widget can be handed
+            // the current value.
+            static int  set_ipc_port_last_used = 0;
+            static bool first_frame_port       = true;
+            ImCmd::AddCommand({{"Set image update port", "Set IPC port", "Set listening port"},
+                               []()
+                               {
+                                   first_frame_port = true;
+                                   // Captures nothing: the widget outlives this callback, so a reference
+                                   // capture would dangle.
+                                   ImCmd::PromptWidget(
+                                       []() -> bool
+                                       {
+                                           static int port = 0;
+                                           if (first_frame_port)
+                                           {
+                                               port = int(hdrview()->ipc_port());
+                                               ImGui::SetKeyboardFocusHere();
+                                               first_frame_port = false;
+                                           }
+
+                                           ImGui::SetNextItemWidth(HelloImGui::EmSize(8.f));
+                                           const bool entered = ImGui::InputInt(
+                                               "Port", &port, 0, 0,
+                                               ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_EnterReturnsTrue);
+
+                                           if (ImGui::IsKeyPressed(ImGuiKey_Escape))
+                                               return true; // dismissed; the port is left as it was
+
+                                           if (!entered)
+                                               return false;
+
+                                           hdrview()->set_ipc_port(uint16_t(std::clamp(port, 1, 65535)));
+                                           return true;
+                                       },
+                                       "Enter the port to listen on. 14158 is the one renderers connect to by "
+                                       "default. Press Enter to apply or Escape to cancel.");
+                               },
+                               nullptr,
+                               nullptr,
+                               nullptr,
+                               []() { set_ipc_port_last_used = ++last_used; },
+                               ICON_MY_WATCH_CHANGES,
+                               "",
+                               nullptr,
+                               set_ipc_port_last_used});
+#endif
 
             // add two-step theme selection command
             static int set_theme_last_used = 0;
@@ -1183,7 +1430,7 @@ void HDRViewApp::draw_about_dialog(bool &open)
                 // calculate left column based on the longest library name
                 ImGui::PushFont(hdrview()->font("sans bold"), ImGui::GetStyle().FontSizeBase);
 #ifndef __EMSCRIPTEN__
-                float col_width = ImGui::CalcTextSize("portable-file-dialogs").x;
+                float col_width = ImGui::CalcTextSize("nativefiledialog-extended").x;
 #else
                 float col_width = ImGui::CalcTextSize("emscripten-browser-file").x;
 #endif
@@ -1243,24 +1490,29 @@ void HDRViewApp::draw_about_dialog(bool &open)
                         "https://github.com/sgorsten/linalg");
                     ImGui::PE::Hyperlink("NanoGUI", "Bits of code from Wenzel Jakob's BSD-licensed NanoGUI library.",
                                          "https://github.com/mitsuba-renderer/nanogui");
+#ifndef __EMSCRIPTEN__
+                    ImGui::PE::Hyperlink(
+                        "nativefiledialog-extended",
+                        "Bernard Teo's zlib-licensed native file dialogs for Windows, macOS and Linux.",
+                        "https://github.com/btzy/nativefiledialog-extended");
+#endif
                     ImGui::PE::Hyperlink("OpenEXR", "High Dynamic-Range (HDR) image file format.",
                                          "https://github.com/AcademySoftwareFoundation/openexr");
                     if (HDRVIEW_ENABLE_AVCI)
                         ImGui::PE::Hyperlink("OpenH264", "For decoding AVC/AVCI/AVCS/H264 files.",
                                              "https://github.com/cisco/openh264");
                     if (HDRVIEW_ENABLE_J2K)
-                        ImGui::PE::Hyperlink("OpenJPEG", "For encoding/decoding J2K- and HTJ2K-compressed HEIF images.",
+                        ImGui::PE::Hyperlink("OpenJPEG",
+                                             "For encoding/decoding J2K and HTJ2K codestreams, in native JPEG 2000 "
+                                             "files and HEIF containers.",
                                              "https://github.com/uclouvain/openjpeg");
                     if (HDRVIEW_ENABLE_HTJ2K)
                         ImGui::PE::Hyperlink("OpenJPH", "For encoding HTJ2K-compressed HEIF images.",
                                              "https://github.com/aous72/OpenJPH");
-#ifndef __EMSCRIPTEN__
-                    ImGui::PE::Hyperlink("portable-file-dialogs",
-                                         "Sam Hocevar's WTFPL portable GUI dialogs library, C++11, single-header.",
-                                         "https://github.com/samhocevar/portable-file-dialogs");
-#endif
                     ImGui::PE::Hyperlink("smalldds", "Single-header library for loading DDS images.",
                                          "https://github.com/wkjarosz/smalldds");
+                    ImGui::PE::Hyperlink("sokol-shdc", "For cross-compiling shaders from a single source.",
+                                         "https://github.com/floooh/sokol-tools");
                     ImGui::PE::Hyperlink("stb_image/write",
                                          "Single-header libraries for loading/saving various image formats.",
                                          "https://github.com/nothings/stb");
@@ -1288,6 +1540,7 @@ void HDRViewApp::draw_about_dialog(bool &open)
                 auto build_info_text = [&]()
                 {
                     auto heif_info = get_heif_info();
+                    auto j2k_info  = get_j2k_info();
                     auto jpg_info  = get_jpg_info();
                     auto png_info  = get_png_info();
                     auto jxl_info  = get_jxl_info();
@@ -1305,7 +1558,13 @@ void HDRViewApp::draw_about_dialog(bool &open)
                     info += fmt::format("{:<16} : {}\n", "Renderer backend", renderer_backend);
 
                     info += fmt::format("{:<16} : {}\n", "ImGui version", ImGui::GetVersion());
-                    info += fmt::format("{:<16} : {}\n", "EDR support", hasEdrSupport() ? "yes" : "no");
+                    info += fmt::format("{:<16} : {}\n", "HDR support", supports_hdr() ? "yes" : "no");
+                    info += fmt::format("{:<16} : {}\n", "Display", m_display_cs.name());
+                    // Worth showing even though the histogram already draws it: the one display property
+                    // that moves on its own.
+                    const float headroom = display_headroom();
+                    info += fmt::format("{:<16} : {}\n", "Display headroom",
+                                        headroom > 0.f ? fmt::format("{:.3g}x SDR white", headroom) : "unknown");
 
                     info += fmt::format("{:<16} : {}\n", "__EMSCRIPTEN__",
 #ifdef __EMSCRIPTEN__
@@ -1346,6 +1605,7 @@ void HDRViewApp::draw_about_dialog(bool &open)
                     info += PRINT_FEATURE("{:22} : {}\n", HDRVIEW_ENABLE_J2K);
                     info += PRINT_FEATURE("{:22} : {}\n", HDRVIEW_ENABLE_HTJ2K);
                     info += PRINT_FEATURE("{:22} : {}\n", HDRVIEW_ENABLE_AVIF);
+                    info += PRINT_FEATURE("{:22} : {}\n", HDRVIEW_ENABLE_DAV1D);
                     info += PRINT_FEATURE("{:22} : {}\n", HDRVIEW_ENABLE_HEIC);
                     info += PRINT_FEATURE("{:22} : {}\n", HDRVIEW_ENABLE_AVCI);
                     info += PRINT_FEATURE("{:22} : {}\n", HDRVIEW_ENABLE_LIBWEBP);
@@ -1372,6 +1632,7 @@ void HDRViewApp::draw_about_dialog(bool &open)
                     info += fmt::format("{:<8} {:<15}\n", "libtiff", tiff_info.value("version", "not enabled"));
                     info += fmt::format("{:<8} {:<15}\n", "libuhdr", uhdr_info.value("version", "not enabled"));
                     info += fmt::format("{:<8} {:<15}\n", "libwebp", webp_info.value("version", "not enabled"));
+                    info += fmt::format("{:<8} {:<15}\n", "openjpeg", j2k_info.value("version", "not enabled"));
 
                     if (png_info.value("enabled", false))
                     {
@@ -1388,8 +1649,8 @@ void HDRViewApp::draw_about_dialog(bool &open)
                     if (heif_info.value("enabled", false))
                     {
                         info += "\nlibheif compression support:\n";
-                        info += fmt::format("{:<13} {:<8} {:<8}\n", "Format", "decoding", "encoding");
-                        info += fmt::format("{:=<13} {:=<8} {:=<8}\n", "", "", "");
+                        info += fmt::format("{:<13} {:<8} {:<8} {}\n", "Format", "decoding", "encoding", "decoder");
+                        info += fmt::format("{:=<13} {:=<8} {:=<8} {:=<24}\n", "", "", "", "");
                         if (heif_info.contains("features") && heif_info["features"].contains("compression"))
                         {
                             for (auto &it : heif_info["features"]["compression"].items())
@@ -1398,8 +1659,10 @@ void HDRViewApp::draw_about_dialog(bool &open)
                                 auto val   = it.value();
                                 bool dec   = val.value("decoder", false);
                                 bool enc   = val.value("encoder", false);
-                                info +=
-                                    fmt::format("{:<13} {:<8} {:<8}\n", codec, dec ? "yes" : "no", enc ? "yes" : "no");
+                                // Which plugin decodes matters where more than one can: AVIF is decoded by
+                                // dav1d when it is available and by libaom otherwise, several times slower.
+                                info += fmt::format("{:<13} {:<8} {:<8} {}\n", codec, dec ? "yes" : "no",
+                                                    enc ? "yes" : "no", val.value("decoder_used", ""));
                             }
                         }
                     }

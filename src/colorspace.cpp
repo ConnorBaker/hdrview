@@ -376,18 +376,18 @@ static float2 s_white_point_values[] = {
     {0.29902f, 0.31485f}, // D75:	North sky daylight
     {0.28315f, 0.29711f}, // D93:	high-efficiency blue phosphor monitors, BT.2035
     {0.3140f, 0.3510f},   // DCI: ~6300 K
-    {0.31310f, 0.33727f}, // F1:	daylight fluorescent
-    {0.37208f, 0.37529f}, // F2:	cool white fluorescent
-    {0.40910f, 0.39430f}, // F3:	white fluorescent
-    {0.44018f, 0.40329f}, // F4:	warm white fluorescent
-    {0.31379f, 0.34531f}, // F5:	daylight fluorescent
-    {0.37790f, 0.38835f}, // F6:	light white fluorescent
-    {0.31292f, 0.32933f}, // F7:	D65 simulator, daylight simulator
-    {0.34588f, 0.35875f}, // F8:	D50 simulator, Sylvania F40 Design 50
-    {0.37417f, 0.37281f}, // F9:	cool white deluxe fluorescent
-    {0.34609f, 0.35986f}, // F10:	Philips TL85, Ultralume 50
-    {0.38052f, 0.37713f}, // F11:	Philips TL84, Ultralume 40
-    {0.43695f, 0.40441f}, // F12:	Philips TL83, Ultralume 30
+    {0.31306f, 0.33710f}, // F1:	daylight fluorescent
+    {0.37207f, 0.37512f}, // F2:	cool white fluorescent
+    {0.40909f, 0.39411f}, // F3:	white fluorescent
+    {0.44018f, 0.40309f}, // F4:	warm white fluorescent
+    {0.31375f, 0.34515f}, // F5:	daylight fluorescent
+    {0.37788f, 0.38819f}, // F6:	light white fluorescent
+    {0.31285f, 0.32917f}, // F7:	D65 simulator, daylight simulator
+    {0.34580f, 0.35861f}, // F8:	D50 simulator, Sylvania F40 Design 50
+    {0.37410f, 0.37268f}, // F9:	cool white deluxe fluorescent
+    {0.34579f, 0.35875f}, // F10:	Philips TL85, Ultralume 50
+    {0.38054f, 0.37691f}, // F11:	Philips TL84, Ultralume 40
+    {0.43702f, 0.40421f}, // F12:	Philips TL83, Ultralume 30
     {0.44757f, 0.40745f}, // A:	incandescent / tungsten
     {0.34842f, 0.35161f}, // B:	obsolete, direct sunlight at noon
     {0.31006f, 0.31616f}, // C:	obsolete, average / North sky daylight
@@ -430,7 +430,7 @@ static const Chromaticities s_gamut_chromaticities[] = {
     {{0.6300f, 0.3400f}, {0.3100f, 0.5950f}, {0.1550f, 0.0700f}, s_white_point_values[WhitePoint_D65]},
     {{0.6810f, 0.3190f}, {0.2430f, 0.6920f}, {0.1450f, 0.0490f}, s_white_point_values[WhitePoint_C]},
     {{0.7080f, 0.2920f}, {0.1700f, 0.7970f}, {0.1310f, 0.0460f}, s_white_point_values[WhitePoint_D65]},
-    {{0.7350f, 0.2650f}, {0.2740f, 0.7170f}, {0.1670f, 0.0090f}, s_white_point_values[WhitePoint_E]},
+    {{1.f, 0.f}, {0.f, 1.f}, {0.f, 0.f}, s_white_point_values[WhitePoint_E]}, // H.273: CIE 1931 XYZ itself
     {{0.6800f, 0.3200f}, {0.2650f, 0.6900f}, {0.1500f, 0.0600f}, s_white_point_values[WhitePoint_DCI]},
     {{0.6800f, 0.3200f}, {0.2650f, 0.6900f}, {0.1500f, 0.0600f}, s_white_point_values[WhitePoint_D65]},
     {{0.6300f, 0.3400f}, {0.2950f, 0.6050f}, {0.1550f, 0.0770f}, s_white_point_values[WhitePoint_D65]},
@@ -476,12 +476,26 @@ static const char *s_transfer_function_names[TransferFunction::Count + 1] = {
     "DCI-P3",                  // TransferFunction::DCI_P3
     nullptr};
 
-static const char *s_alpha_type_names[] = {"None", "Premultiplied Linear", "Premultiplied Non-Linear", "Straight",
-                                           nullptr};
+static const char *s_transparency_type_names[] = {"None", "Premultiplied Linear", "Premultiplied Non-Linear",
+                                                  "Straight", nullptr};
 
-const char *alpha_type_name(AlphaType_ at) { return s_alpha_type_names[at]; }
+// Spelled out, unlike s_transparency_type_names: the metadata panel reports what the file turned out to hold,
+// where one word is enough, while the combo asks the user to choose between the kinds.
+static const char *s_transparency_override_names[] = {"None", "Premultiplied, in linear light",
+                                                      "Premultiplied, after transfer", "Straight", nullptr};
 
-const char **alpha_type_names() { return s_alpha_type_names; }
+const char *transparency_type_name(TransparencyType at) { return s_transparency_type_names[at]; }
+
+const char *transparency_override_name(TransparencyType at) { return s_transparency_override_names[at]; }
+
+const char **transparency_type_names() { return s_transparency_type_names; }
+
+float3x3 saturation_matrix(float saturation, float3 Yw)
+{
+    // in this form s = 1 gives exactly the identity
+    const float3x3 gray = la::outerprod(float3{1.f}, Yw);
+    return saturation * float3x3{la::identity} + (1.f - saturation) * gray;
+}
 
 float2 white_point(WhitePoint_ wp)
 {
@@ -513,6 +527,17 @@ const char *color_gamut_name(const ColorGamut_ primaries)
 }
 
 const char **color_gamut_names() { return s_gamut_names; }
+
+const char *adaptation_method_name(AdaptationMethod method)
+{
+    switch (method)
+    {
+    case AdaptationMethod_XYZScaling: return "XYZ scaling";
+    case AdaptationMethod_Bradford: return "Bradford";
+    case AdaptationMethod_VonKries: return "Von Kries";
+    default: return "None";
+    }
+}
 
 Chromaticities gamut_chromaticities(ColorGamut_ primaries)
 {
@@ -588,7 +613,8 @@ TransferFunction transfer_function_from_CICP(int tc)
     case 2: return TransferFunction::Unspecified;
     case 1: [[fallthrough]];
     case 6: [[fallthrough]];
-    case 12: [[fallthrough]]; // FIXME: is this actually the same?
+    // 12 is BT.1361's extended-gamut curve, which agrees with BT.709's above -0.0045 and so decodes as it does
+    case 12: [[fallthrough]];
     case 14: [[fallthrough]];
     case 15: return TransferFunction::ITU;
     case 4: return {TransferFunction::Gamma, 2.2f};
@@ -828,24 +854,6 @@ Chromaticities primaries_from_matrix(const float3x3 &rgb_to_XYZ)
     return result;
 }
 
-float3 YC_to_RGB(float3 input, float3 Yw)
-{
-    if (input[0] == 0.f && input[2] == 0.f)
-        //
-        // Special case -- both chroma channels are 0.  To avoid
-        // rounding errors, we explicitly set the output R, G and B
-        // channels equal to the input luminance.
-        //
-        return float3(input[1], input[1], input[1]);
-
-    float Y = input[1];
-    float r = (input[0] + 1.f) * input[1];
-    float b = (input[2] + 1.f) * input[1];
-    float g = (Y - r * Yw.x - b * Yw.z) / Yw.y;
-
-    return float3(r, g, b);
-}
-
 float3 RGB_to_YC(float3 input, float3 Yw)
 {
     //
@@ -879,8 +887,8 @@ float3 RGB_to_YC(float3 input, float3 Yw)
     {
         output[1] = dot(input, Yw);
         float Y   = output[1];
-        input[0]  = (std::abs(input[0] - Y) < FLT_MAX * Y) ? (input[0] - Y) / Y : 0;
-        input[2]  = (std::abs(input[2] - Y) < FLT_MAX * Y) ? (input[2] - Y) / Y : 0;
+        output[0] = (std::abs(input[0] - Y) < FLT_MAX * Y) ? (input[0] - Y) / Y : 0;
+        output[2] = (std::abs(input[2] - Y) < FLT_MAX * Y) ? (input[2] - Y) / Y : 0;
     }
     return output;
 }
@@ -903,16 +911,52 @@ const float3 &sRGB_Yw()
     return Yw;
 }
 
-Color3 linear_to_sRGB(const Color3 &c) { return la::apply(linear_to_sRGB<float>, c); }
-Color4 linear_to_sRGB(const Color4 &c) { return {linear_to_sRGB(c.xyz()), c.w}; }
-Color3 sRGB_to_linear(const Color3 &c) { return la::apply(sRGB_to_linear<float>, c); }
-Color4 sRGB_to_linear(const Color4 &c) { return {sRGB_to_linear(c.xyz()), c.w}; }
+// the shaders switch on src/shared/colorspace.h's plain-int copy of TransferFunction::Type_
+static_assert(shader::TF_UNSPECIFIED == TransferFunction::Unspecified &&
+                  shader::TF_LINEAR == TransferFunction::Linear && shader::TF_GAMMA == TransferFunction::Gamma &&
+                  shader::TF_SRGB == TransferFunction::sRGB && shader::TF_ITU == TransferFunction::ITU &&
+                  shader::TF_BT2100_PQ == TransferFunction::BT2100_PQ &&
+                  shader::TF_BT2100_HLG == TransferFunction::BT2100_HLG &&
+                  shader::TF_ST240 == TransferFunction::ST240 && shader::TF_LOG100 == TransferFunction::Log100 &&
+                  shader::TF_LOG100_SQRT10 == TransferFunction::Log100_Sqrt10 &&
+                  shader::TF_IEC61966_2_4 == TransferFunction::IEC61966_2_4 &&
+                  shader::TF_DCI_P3 == TransferFunction::DCI_P3 && TransferFunction::Count == 12,
+              "TransferFunction::Type_ differs from src/shared/colorspace.h's TF_ constants, which the shaders use");
 
-Color3 linear_to_gamma(const Color3 &c, const Color3 &inv_gamma)
+float  from_linear(float linear, const TransferFunction tf) { return shader::from_linear(linear, tf.type, tf.gamma); }
+float3 from_linear(float3 linear, const TransferFunction tf) { return shader::from_linear(linear, tf.type, tf.gamma); }
+float  to_linear(float encoded, const TransferFunction tf) { return shader::to_linear(encoded, tf.type, tf.gamma); }
+float3 to_linear(const float3 &encoded, const TransferFunction tf)
+{ return shader::to_linear(encoded, tf.type, tf.gamma); }
+
+Color4 tonemap(Color4 color, float gamma, Tonemap_ tonemap_mode, Colormap_ colormap, bool reverse_colormap)
 {
-    return la::apply(linear_to_gamma<float>, c, inv_gamma);
+    float3 colormap_sRGB{0.f};
+    if (tonemap_mode != Tonemap_Gamma)
+        colormap_sRGB =
+            float4{Colormap::sample(colormap, shader::colormap_coordinate(color.xyz(), tonemap_mode, reverse_colormap))}
+                .xyz();
+    return shader::tonemap(color, tonemap_mode, gamma, colormap_sRGB);
 }
-Color4 linear_to_gamma(const Color4 &c, const Color3 &inv_gamma) { return {linear_to_gamma(c.xyz(), inv_gamma), c.w}; }
+
+float2 blend(float2 top, float2 bottom, BlendMode blend_mode)
+{
+    float diff  = top.x - bottom.x;
+    float alpha = top.y + bottom.y * (1.f - top.y);
+    switch (blend_mode)
+    {
+    // case BlendMode_Normal:
+    default: return float2(top.x + bottom.x * (1.f - top.y), alpha);
+    case BlendMode_Multiply: return float2(top.x * bottom.x, alpha);
+    case BlendMode_Divide: return float2(top.x / bottom.x, alpha);
+    case BlendMode_Add: return float2(top.x + bottom.x, alpha);
+    case BlendMode_Average: return 0.5f * (top + bottom);
+    case BlendMode_Subtract: return float2(diff, alpha);
+    case BlendMode_Relative_Subtract: return float2(diff / (bottom.x + 0.01f), alpha);
+    case BlendMode_Difference: return float2(abs(diff), alpha);
+    case BlendMode_Relative_Difference: return float2(abs(diff) / (bottom.x + 0.01f), alpha);
+    }
+}
 
 void xyYToXZ(float *X, float *Z, float x, float y, float Y)
 {
@@ -1054,10 +1098,10 @@ void to_linear(float *r, float *g, float *b, int num_pixels, int num_channels, T
                      {
                          for (int i = start; i < end; ++i)
                          {
-                             auto rgb      = EOTF_BT2100_HLG(float3{r[i * stride], g[i * stride], b[i * stride]});
-                             r[i * stride] = rgb[0] / 219.f;
-                             g[i * stride] = rgb[1] / 219.f;
-                             b[i * stride] = rgb[2] / 219.f;
+                             auto rgb = shader::EOTF_BT2100_HLG(float3{r[i * stride], g[i * stride], b[i * stride]});
+                             r[i * stride] = rgb[0] / HDR_REFERENCE_WHITE_NITS;
+                             g[i * stride] = rgb[1] / HDR_REFERENCE_WHITE_NITS;
+                             b[i * stride] = rgb[2] / HDR_REFERENCE_WHITE_NITS;
                          }
                      });
     }
@@ -1083,7 +1127,8 @@ void from_linear(float *pixels, int3 size, TransferFunction tf)
             parallel_for(blocked_range<int>(0, size.x * size.y, 1024 * 1024),
                          [rgb = reinterpret_cast<float3 *>(pixels)](int start, int end, int, int)
                          {
-                             for (int i = start; i < end; ++i) rgb[i] = inverse_EOTF_BT2100_HLG(rgb[i] * 219.f);
+                             for (int i = start; i < end; ++i)
+                                 rgb[i] = shader::inverse_EOTF_BT2100_HLG(rgb[i] * HDR_REFERENCE_WHITE_NITS);
                          });
         else // size.z == 4
             // don't modify the alpha channel
@@ -1091,7 +1136,8 @@ void from_linear(float *pixels, int3 size, TransferFunction tf)
                          [rgba = reinterpret_cast<float4 *>(pixels)](int start, int end, int, int)
                          {
                              for (int i = start; i < end; ++i)
-                                 rgba[i].xyz() = inverse_EOTF_BT2100_HLG(rgba[i].xyz() * 219.f);
+                                 rgba[i].xyz() =
+                                     shader::inverse_EOTF_BT2100_HLG(rgba[i].xyz() * HDR_REFERENCE_WHITE_NITS);
                          });
     }
     else

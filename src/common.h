@@ -14,6 +14,8 @@
 
 #include "fwd.h"
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -24,7 +26,7 @@
 #include <spdlog/mdc.h>
 #include <spdlog/spdlog.h>
 
-/*!
+/**
     @brief A generic scope guard that invokes a callback upon destruction.
 
     This class template allows you to create a scope guard that executes a
@@ -323,7 +325,7 @@ inline T saturate(T a)
     return std::clamp(a, T(0), T(1));
 }
 
-/*!
+/**
  * @brief  Linear interpolation.
  *
  * Linearly interpolates between \a a and \a b, using parameter t.
@@ -340,7 +342,7 @@ inline T lerp(T a, T b, S t)
     return T((S(1) - t) * a + t * b);
 }
 
-/*!
+/**
  * @brief Inverse linear interpolation.
  *
  * Given three values \a a, \a b, \a m, determines the parameter value
@@ -357,7 +359,7 @@ inline T lerp_factor(T a, T b, T m)
     return (m - a) / (b - a);
 }
 
-/*!
+/**
  * @brief Smoothly interpolates between 0 and 1 as x moves between a and b.
  *
  * Does a smooth s-curve (Hermite) interpolation between two values.
@@ -374,7 +376,7 @@ inline T smoothstep(T a, T b, T x)
     return t * t * (T(3) - T(2) * t);
 }
 
-/*!
+/**
  * @brief Smoothly interpolates between 0 and 1 as x moves between a and b.
  *
  * Does a smooth s-curve interpolation between two values using the
@@ -392,7 +394,7 @@ inline T smootherstep(T a, T b, T x)
     return t * t * t * (t * (t * T(6) - T(15)) + T(10));
 }
 
-//! Returns a modulus b.
+/// Returns a modulus b.
 template <typename T>
 inline T mod(T a, T b)
 {
@@ -417,12 +419,13 @@ std::string_view              get_basename(std::string_view path);
 std::vector<std::string_view> split(std::string_view text, std::string_view delim);
 std::string                   to_lower(std::string_view str);
 std::string                   to_upper(std::string_view str);
-std::pair<float, std::string> human_readable_size(size_t bytes);
 // Helper to split "archive.zip/entry.png" into zip and entry
 bool split_zip_entry(std::string_view filename, std::string &zip_path, std::string &entry_path);
+/// Whether `path` names an http(s) URL rather than something on the filesystem.
+bool is_url(std::string_view path);
 
 /// Run func on each line of the input string
-void process_lines(std::string_view input, std::function<void(std::string_view &)> op);
+void process_lines(std::string_view input, std::function<void(std::string_view)> op);
 /// Indent the input string by amount spaces. Skips the first line by default, unless also_indent_first is true
 std::string                     indent(std::string_view input, bool also_indent_first = false, int amount = 2);
 std::string                     add_line_numbers(std::string_view input);
@@ -454,15 +457,19 @@ int next_matching_index(const std::vector<T> &vec, int current_index, Criterion 
     if (vec.empty())
         return current_index; // Return current index if vector is empty
 
-    const size_t size = vec.size();
+    const int size = (int)vec.size();
+    const int step = (direction == Direction_Forward) ? 1 : -1;
 
-    size_t index_increment =
-        (direction == Direction_Forward) ? 1 : (size - 1); // Increment/decrement based on direction
+    // current_index is -1 whenever nothing is selected (no current image, or a group index update_visibility()
+    // cleared), and a session file can name one past the end. Neither is a position to step from, so start at
+    // the near end instead: the first element going forward, the last going backward. Signed throughout --
+    // taking a negative index modulo an unsigned size gives a remainder of 2^64 % size, not of the index.
+    int i = (current_index >= 0 && current_index < size) ? mod(current_index + step, size)
+                                                         : (direction == Direction_Forward ? 0 : size - 1);
 
-    for (size_t i = (current_index + index_increment) % size, count = 0; count < size;
-         i = (i + index_increment) % size, ++count)
-        if (criterion(i, vec[i]))
-            return (int)i; // Found the next matching element
+    for (int count = 0; count < size; i = mod(i + step, size), ++count)
+        if (criterion((size_t)i, vec[i]))
+            return i; // Found the next matching element
 
     return current_index; // Nothing matched, return current index
 }
@@ -489,9 +496,25 @@ size_t nth_matching_index(const std::vector<T> &vec, size_t n, Criterion criteri
     return vec.size(); // Return vec.size() if the nth matching element is not found
 }
 
-//! Given a collection of strings (e.g. file names) that might share a common prefix and suffix, determine the character
-//! range that is unique across the strings
+/// The character range that is unique across a collection of strings (e.g. file names) sharing prefix and suffix
 std::pair<int, int> find_common_prefix_suffix(const std::vector<std::string> &names);
+
+/// Shorten a collection of related names (e.g. file paths) down to what distinguishes them.
+/**
+    Trims the prefix and suffix shared by every name, marking each trimmed end with an ellipsis, and keeps
+    whole words. A name with nothing unique left -- the paths are all identical, or one name is entirely a
+    suffix of the others -- falls back to its own file name.
+
+    \returns One short name per input, in the same order.
+*/
+std::vector<std::string> shorten_names(const std::vector<std::string> &names);
+
+/// Percent of a download still outstanding, for the status bar's progress readout.
+/**
+    Guards a total of zero, which a server sending no content length reports, and rounds up, so the bar
+    stays visible until the download is finished.
+*/
+int download_percent_remaining(int64_t bytes_loaded, int64_t total_bytes);
 
 // Compare two strings in "natural" order (e.g. file2 < file10)
 bool natural_less(const std::string_view a, const std::string_view b);

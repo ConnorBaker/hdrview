@@ -1,4 +1,4 @@
-/** \file app.cpp
+/** \file theme.cpp
     \author Wojciech Jarosz
 */
 
@@ -233,8 +233,16 @@ const char *Theme::name(int t)
 
 static void apply(int theme)
 {
+    // Applying a theme replaces the whole ImGuiStyle. FontScaleDpi belongs to Hello ImGui, which sets it
+    // from the display's DPI, so carry it across.
+    float dpi_scale = ImGui::GetStyle().FontScaleDpi;
+
     if (theme >= 0)
     {
+        // A built-in theme's style function starts from the live style and sets only the fields it
+        // defines, so reset first, or it inherits the previous theme's geometry and DPI scaling.
+        ImGui::GetStyle() = ImGuiStyle();
+
         ImGuiTheme::ImGuiTheme_ t                               = (ImGuiTheme::ImGuiTheme_)theme;
         GetRunnerParams()->imGuiWindowParams.tweakedTheme.Theme = t;
         ImGuiTheme::ApplyTheme(t);
@@ -245,6 +253,20 @@ static void apply(int theme)
         apply_hdrview_light_theme();
 
     // otherwise, its a custom theme, and we keep the parameters that were read from the config file
+
+    if (theme != Theme::CUSTOM_THEME)
+    {
+        ImGuiStyle &style  = ImGui::GetStyle();
+        style.FontScaleDpi = dpi_scale;
+
+        // The reset above cleared FontSizeBase, but within a frame Dear ImGui writes the current font size back
+        // into it on every font change. It takes a new base size only through _NextFrameFontSizeBase, as its style
+        // editor does, so ask for the size it starts with: the default font's.
+        const ImGuiIO &io   = ImGui::GetIO();
+        const ImFont  *font = io.FontDefault ? io.FontDefault : io.Fonts->Fonts.Size ? io.Fonts->Fonts[0] : nullptr;
+        if (font && font->LegacySize > 0.f)
+            style._NextFrameFontSizeBase = font->LegacySize;
+    }
 }
 
 void Theme::set(int t)
@@ -259,6 +281,16 @@ void Theme::set(int t)
     theme = t;
 
     apply(theme);
+
+    // apply() leaves non-custom themes at nominal, DPI-unscaled geometry. Hello ImGui scales geometry for
+    // DPI only on the second frame after startup (HandleDpiOnSecondFrame()), so a theme set after that
+    // needs it reapplied here.
+    if (theme != CUSTOM_THEME)
+    {
+        float dpi_scale = GetRunnerParams()->dpiAwareParams.dpiWindowSizeFactor;
+        if (dpi_scale > 1.f)
+            ImGui::GetStyle().ScaleAllSizes(dpi_scale);
+    }
 }
 
 void Theme::load(json j)
@@ -358,7 +390,11 @@ void Theme::load(json j)
             read_float1("DockingSeparatorSize", style.DockingSeparatorSize);
             read_float1("FontSizeBase", style.FontSizeBase);
             read_float1("FontScaleMain", style.FontScaleMain);
-            read_float1("FontScaleDpi", style.FontScaleDpi);
+            // FontScaleDpi belongs to Hello ImGui, which sets it from the current display, so a value saved
+            // against a different monitor must not be restored over it. A file still carrying the key has the
+            // DPI factor baked into FontSizeBase; divide it back out. Saving drops the key.
+            if (j_style.contains("FontScaleDpi") && style.FontScaleDpi > 0.f)
+                style.FontSizeBase /= style.FontScaleDpi;
             read_float1("CircleTessellationMaxError", style.CircleTessellationMaxError);
             if (j_style.contains("WindowMenuButtonPosition"))
                 style.WindowMenuButtonPosition = (ImGuiDir)j_style["WindowMenuButtonPosition"].get<int>();
@@ -445,7 +481,6 @@ void Theme::save(json &j, float dpiWindowSizeFactor) const
     j_style["DockingSeparatorSize"]        = style.DockingSeparatorSize;
     j_style["FontSizeBase"]                = style.FontSizeBase;
     j_style["FontScaleMain"]               = style.FontScaleMain;
-    j_style["FontScaleDpi"]                = style.FontScaleDpi;
     j_style["CircleTessellationMaxError"]  = style.CircleTessellationMaxError;
     j_style["WindowMenuButtonPosition"]    = (int)style.WindowMenuButtonPosition;
 

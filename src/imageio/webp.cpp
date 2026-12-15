@@ -1,21 +1,23 @@
-#include "webp.h"
-#include "json.h"
 //
 // Copyright (C) Wojciech Jarosz. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can
 // be found in the LICENSE.txt file.
 //
 
-#include "app.h"
-#include "common.h"
-#include "image.h"
 #include "webp.h"
+#include "common.h"
+#include "icc.h"
+#include "image.h"
+#include "imageio/alpha.h"
+#include "imageio/image_loader.h"
+#include "imageio/streams.h"
+#include "json.h"
+#include "save_options.h"
 
 using namespace std;
 
 struct WebPSaveOptions
 {
-    float            gain     = 1.f;
     bool             lossless = false;
     float            quality  = 95.f;
     TransferFunction tf       = TransferFunction::sRGB;
@@ -34,13 +36,13 @@ vector<ImagePtr> load_webp_image(istream &is, string_view filename, const ImageL
     throw runtime_error("WebP support not enabled in this build.");
 }
 
-void save_webp_image(const Image &img, std::ostream &os, std::string_view filename, float gain, float quality,
-                     bool lossless, TransferFunction tf)
+void save_webp_image(const Image &img, std::ostream &os, std::string_view filename, float quality, bool lossless,
+                     TransferFunction tf)
 {
     throw runtime_error("WebP support not enabled in this build.");
 }
 
-WebPSaveOptions *webp_parameters_gui() { return &s_opts; }
+WebPSaveOptions *webp_parameters_gui(SaveContext &) { return &s_opts; }
 
 void save_webp_image(const Image &img, std::ostream &os, std::string_view filename, const WebPSaveOptions *params)
 {
@@ -63,8 +65,6 @@ void save_webp_image(const Image &img, std::ostream &os, std::string_view filena
 
 #include "colorspace.h"
 #include "exif.h"
-#include "fonts.h"
-#include "icc.h"
 #include "imgui_ext.h"
 #include "timer.h"
 #include "xmp.h"
@@ -124,34 +124,24 @@ vector<ImagePtr> load_webp_image(istream &is, string_view filename, const ImageL
     if (!check_webp_signature(is))
         throw invalid_argument{"Invalid WebP signature"};
 
-    // Calculate size of stream
-    is.clear();
-    is.seekg(0, ios::end);
-    size_t file_size = static_cast<size_t>(is.tellg());
-    is.seekg(0, ios::beg);
-
-    if (file_size == 0)
+    const StreamBytes data{is};
+    if (data.size() == 0)
         throw invalid_argument{"Empty file"};
-
-    // Read entire file into memory
-    vector<uint8_t> data(file_size);
-    is.read(reinterpret_cast<char *>(data.data()), file_size);
-    if (static_cast<size_t>(is.gcount()) != file_size)
-        throw runtime_error{
-            fmt::format("Failed to read file: expected {} bytes, got {} bytes", file_size, is.gcount())};
 
     Timer timer;
 
     // Setup demuxer for metadata and animation info
-    WebPData     webp_data = {data.data(), file_size};
+    WebPData     webp_data = {data.data(), data.size()};
     WebPDemuxer *demux     = WebPDemux(&webp_data);
     if (!demux)
         throw runtime_error{"Failed to demux WebP image"};
     auto demux_guard = ScopeGuard{[demux] { WebPDemuxDelete(demux); }};
 
     // Get canvas size (for animations, this may differ from first frame size)
-    const int      canvas_width  = (int)WebPDemuxGetI(demux, WEBP_FF_CANVAS_WIDTH);
-    const int      canvas_height = (int)WebPDemuxGetI(demux, WEBP_FF_CANVAS_HEIGHT);
+    const int canvas_width  = (int)WebPDemuxGetI(demux, WEBP_FF_CANVAS_WIDTH);
+    const int canvas_height = (int)WebPDemuxGetI(demux, WEBP_FF_CANVAS_HEIGHT);
+    check_image_dimensions(canvas_width, canvas_height, "WebP");
+
     const uint32_t flags         = WebPDemuxGetI(demux, WEBP_FF_FORMAT_FLAGS);
     const uint32_t loop_count    = WebPDemuxGetI(demux, WEBP_FF_LOOP_COUNT);
     const uint32_t frame_count   = WebPDemuxGetI(demux, WEBP_FF_FRAME_COUNT);
@@ -286,9 +276,10 @@ vector<ImagePtr> load_webp_image(istream &is, string_view filename, const ImageL
         int              frame_idx = 0;
         const ScopeGuard iter_guard{[&iter] { WebPDemuxReleaseIterator(&iter); }};
         do {
-            // Check channel filter
+            // select whole frames by name here; load_image() applies the selector per channel afterwards,
+            // and a still image has no name to match against
             string partname = has_animation ? fmt::format("frame {:04}", frame_idx) : "";
-            if (!filter.PassFilter(partname.c_str()))
+            if (has_animation && !filter.PassFilter(partname.c_str()))
             {
                 spdlog::debug("Skipping frame {} (filtered out)", frame_idx);
                 frame_idx++;
@@ -319,13 +310,15 @@ vector<ImagePtr> load_webp_image(istream &is, string_view filename, const ImageL
 
             // If background is transparent and we're not compositing over previous frame,
             // we can use frame size as data window, otherwise have to form an image for the full canvas
-            const bool use_full_canvas  = !transparent_bg || !use_bg;
-            const int  img_width        = use_full_canvas ? canvas_width : frame_width;
-            const int  img_height       = use_full_canvas ? canvas_height : frame_height;
-            auto       frame_image      = make_shared<Image>(int2{img_width, img_height}, num_channels);
-            frame_image->filename       = filename;
-            frame_image->partname       = partname;
-            frame_image->alpha_type     = has_alpha ? AlphaType_Straight : AlphaType_None;
+            const bool use_full_canvas = !transparent_bg || !use_bg;
+            const int  img_width       = use_full_canvas ? canvas_width : frame_width;
+            const int  img_height      = use_full_canvas ? canvas_height : frame_height;
+            auto       frame_image     = make_shared<Image>(int2{img_width, img_height}, num_channels);
+            frame_image->filename      = filename;
+            frame_image->partname      = partname;
+            // WebP's spec makes alpha unassociated
+            frame_image->set_transparency(has_alpha ? TransparencyType_Straight : TransparencyType_None,
+                                          transparency_override_of(opts));
             frame_image->icc_data       = icc_data;
             frame_image->exif           = Exif{exif_data};
             frame_image->xmp_data       = xmp_data;
@@ -338,6 +331,7 @@ vector<ImagePtr> load_webp_image(istream &is, string_view filename, const ImageL
             // Start with base metadata common to all frames
             frame_image->metadata                 = base_metadata;
             frame_image->metadata["pixel format"] = has_alpha ? "RGBA 8-bit" : "RGB 8-bit";
+            frame_image->set_bits_per_sample(8);
 
             // Check if frame is lossy or lossless
             WebPBitstreamFeatures features;
@@ -384,6 +378,10 @@ vector<ImagePtr> load_webp_image(istream &is, string_view filename, const ImageL
 
             // Apply color profile transformations to fragment
             int3 frame_size{frame_width, frame_height, num_channels};
+
+            // inverting the transfer function does not commute with multiplication by alpha; see alpha.h
+            unpremultiply_before_transfer(frame_pixels.data(), frame_size, frame_image->transparency);
+
             if (opts.override_profile)
             {
                 string         profile_desc = color_profile_name(ColorGamut_Unspecified, TransferFunction::Unspecified);
@@ -408,6 +406,8 @@ vector<ImagePtr> load_webp_image(istream &is, string_view filename, const ImageL
 
                 frame_image->metadata["color profile"] = profile_desc;
             }
+
+            repremultiply_after_transfer(frame_pixels.data(), frame_size, frame_image->transparency);
 
             float        *pixels = frame_pixels.data();
             vector<float> canvas_float;
@@ -488,6 +488,56 @@ vector<ImagePtr> load_webp_image(istream &is, string_view filename, const ImageL
     return images;
 }
 
+namespace
+{
+
+void put_le(std::string &s, size_t at, uint32_t v, int bytes)
+{
+    for (int i = 0; i < bytes; ++i) s[at + i] = char((v >> (8 * i)) & 0xff);
+}
+
+std::string riff_chunk(const char *fourcc, const std::string &payload)
+{
+    std::string c = std::string(fourcc, 4) + std::string(4, '\0') + payload;
+    put_le(c, 4, (uint32_t)payload.size(), 4);
+    if (payload.size() % 2)
+        c += '\0'; // chunks are padded to an even size
+    return c;
+}
+
+/// \p webp, an encoder's output, with \p icc in an ICCP chunk, in the extended layout that needs.
+/**
+    A simple file, one VP8 or VP8L chunk, gains the VP8X header that announces the profile, with the alpha flag for an
+    image that has it; an extended one, which libwebp writes for lossy alpha, gets the flag set and the chunk after its
+    header. See https://developers.google.com/speed/webp/docs/riff_container.
+*/
+std::string with_icc_chunk(std::string webp, const std::vector<uint8_t> &icc, int w, int h, bool alpha)
+{
+    constexpr uint8_t icc_flag = 0x20, alpha_flag = 0x10;
+    if (webp.size() < 20 || webp.compare(0, 4, "RIFF") != 0 || webp.compare(8, 4, "WEBP") != 0)
+        throw std::runtime_error{"WebP: unexpected encoder output"};
+
+    const std::string iccp = riff_chunk("ICCP", std::string(icc.begin(), icc.end()));
+    std::string       out;
+    if (webp.compare(12, 4, "VP8X") == 0)
+    {
+        webp[20] = char(uint8_t(webp[20]) | icc_flag);
+        out      = webp.substr(0, 30) + iccp + webp.substr(30); // RIFF, WEBP and the 18-byte VP8X chunk
+    }
+    else
+    {
+        std::string vp8x(10, '\0');
+        vp8x[0] = char(icc_flag | (alpha ? alpha_flag : 0));
+        put_le(vp8x, 4, uint32_t(w - 1), 3);
+        put_le(vp8x, 7, uint32_t(h - 1), 3);
+        out = webp.substr(0, 12) + riff_chunk("VP8X", vp8x) + iccp + webp.substr(12);
+    }
+    put_le(out, 4, uint32_t(out.size() - 8), 4);
+    return out;
+}
+
+} // namespace
+
 void save_webp_image(const Image &img, std::ostream &os, std::string_view filename, const WebPSaveOptions *opts)
 {
     if (!opts)
@@ -495,18 +545,33 @@ void save_webp_image(const Image &img, std::ostream &os, std::string_view filena
 
     Timer timer;
 
+    // WebP names its transfer function and primaries only through an ICC profile in an ICCP chunk; without one a
+    // reader takes it for sRGB over BT.709's primaries
+    const TransferFunction tf =
+        webp_offers_tf(opts->tf) ? opts->tf : labeled_tf(opts->tf, TransferFunction::sRGB, "WebP");
+    const bool           wide = img.chromaticities && named_color_gamut(*img.chromaticities) != ColorGamut_sRGB_BT709;
+    std::vector<uint8_t> icc;
+    if (tf.type != TransferFunction::sRGB || wide)
+        icc = ICCProfile::RGB(img.chromaticities.value_or(Chromaticities{}), tf).bytes();
+
     // Get interleaved RGBA data
     int  w = 0, h = 0, n = 0;
-    auto pixels = img.as_interleaved<uint8_t>(
-        &w, &h, &n, opts->gain,
-        opts->tf.type == TransferFunction::sRGB ? TransferFunction::sRGB : TransferFunction::Linear, true);
+    auto pixels = img.as_interleaved<uint8_t>(&w, &h, &n, tf, true, true, /*convert_to_sRGB*/ icc.empty());
 
-    // WebP supports RGB or RGBA
+    // libwebp's API takes only RGB/RGBA, so widen a narrower group to what the viewport shows
+    if (n < 3)
+    {
+        const bool gray = n == 1 || group_has_alpha(img.groups[img.selected_group].type);
+        spdlog::warn("WebP stores no grayscale; widening {} channel{} to RGB{}.", n, n == 1 ? "" : "s",
+                     gray && n == 2 ? "A" : "");
+        pixels = widen_to_rgb(pixels.get(), w, h, n, gray, &n);
+    }
+
     if (n != 3 && n != 4)
         throw runtime_error{fmt::format("WebP only supports RGB or RGBA images, but image has {} channels", n)};
 
     spdlog::info("Encoding {}-channel, {}x{} pixels {} WebP image (quality: {}, lossless: {})", n, w, h,
-                 opts->tf.type == TransferFunction::sRGB ? "sRGB" : "linear", opts->quality, opts->lossless);
+                 transfer_function_name(tf), opts->quality, opts->lossless);
 
     // Setup WebP encoder config
     WebPConfig config;
@@ -559,8 +624,11 @@ void save_webp_image(const Image &img, std::ostream &os, std::string_view filena
     }
 
     // Write to output stream
-    os.write(reinterpret_cast<const char *>(writer.mem), writer.size);
+    std::string bytes(reinterpret_cast<const char *>(writer.mem), writer.size);
     WebPMemoryWriterClear(&writer);
+    if (!icc.empty())
+        bytes = with_icc_chunk(std::move(bytes), icc, w, h, n == 4);
+    os.write(bytes.data(), (std::streamsize)bytes.size());
 
     if (!os.good())
         throw runtime_error{"Failed to write WebP data to output stream"};
@@ -568,62 +636,47 @@ void save_webp_image(const Image &img, std::ostream &os, std::string_view filena
     spdlog::info("Saved WebP image to \"{}\" in {} seconds.", filename, (timer.elapsed() / 1000.f));
 }
 
-void save_webp_image(const Image &img, ostream &os, string_view filename, float gain, float quality, bool lossless,
+void save_webp_image(const Image &img, ostream &os, string_view filename, float quality, bool lossless,
                      TransferFunction tf)
 {
-    WebPSaveOptions opts{gain, lossless, quality, tf};
+    WebPSaveOptions opts{lossless, quality, tf};
     save_webp_image(img, os, filename, &opts);
 }
 
-WebPSaveOptions *webp_parameters_gui()
+WebPSaveOptions *webp_parameters_gui(SaveContext &ctx)
 {
-    if (ImGui::PE::Begin("WebP Save Options", ImGuiTableFlags_Resizable | ImGuiTableFlags_NoBordersInBodyUntilResize))
+    if (begin_options_table(ctx))
     {
-        ImGui::TableSetupColumn("one", ImGuiTableColumnFlags_None);
-        ImGui::TableSetupColumn("two", ImGuiTableColumnFlags_WidthStretch);
-
-        ImGui::PE::Entry(
-            "Gain",
-            [&]
-            {
-                ImGui::BeginGroup();
-                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::IconButtonSize().x -
-                                        ImGui::GetStyle().ItemInnerSpacing.x);
-                auto changed = ImGui::SliderFloat("##Gain", &s_opts.gain, 0.1f, 10.0f);
-                ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
-                if (ImGui::IconButton(ICON_MY_EXPOSURE))
-                    s_opts.gain = exp2f(hdrview()->exposure());
-                ImGui::Tooltip("Set gain from the current viewport exposure value.");
-                ImGui::EndGroup();
-                return changed;
-            },
-            "Multiply the pixels by this value before saving.");
-
-        ImGui::PE::Entry(
-            "Transfer function",
-            [&]
-            {
-                if (ImGui::BeginCombo("##Transfer function", transfer_function_name(s_opts.tf).c_str()))
+        // only a build that can write an ICC profile offers a transfer function other than sRGB
+        if (ICCProfile::can_describe(TransferFunction::Linear))
+        {
+            ImGui::PE::Entry(
+                "Transfer function",
+                [&]
                 {
-                    for (int i = TransferFunction::Linear; i <= TransferFunction::DCI_P3; ++i)
+                    bool changed = false;
+                    if (ImGui::BeginCombo("##Transfer function", transfer_function_name(s_opts.tf).c_str()))
                     {
-                        bool is_selected = (s_opts.tf.type == (TransferFunction::Type_)i);
-                        if (ImGui::Selectable(
-                                transfer_function_name({(TransferFunction::Type_)i, s_opts.tf.gamma}).c_str(),
-                                is_selected))
-                            s_opts.tf.type = (TransferFunction::Type_)i;
-                        if (is_selected)
-                            ImGui::SetItemDefaultFocus();
+                        for (int i = TransferFunction::Linear; i < TransferFunction::Count; ++i)
+                        {
+                            const TransferFunction tf{(TransferFunction::Type_)i, s_opts.tf.gamma};
+                            if (!webp_offers_tf(tf))
+                                continue;
+                            const bool selected = s_opts.tf.type == tf.type;
+                            if (ImGui::Selectable(transfer_function_name(tf).c_str(), selected))
+                                s_opts.tf = tf, changed = true;
+                            if (selected)
+                                ImGui::SetItemDefaultFocus();
+                        }
+                        ImGui::EndCombo();
                     }
-                    ImGui::EndCombo();
-                }
-                return true;
-            },
-            "Encode the pixel values using this transfer function.");
-
-        if (s_opts.tf.type == TransferFunction::Gamma)
-            ImGui::PE::SliderFloat("Gamma", &s_opts.tf.gamma, 0.1f, 5.f, "%.3f", 0,
-                                   "When using a gamma transfer function, this is the gamma value to use.");
+                    return changed;
+                },
+                "Encode the pixel values using this transfer function, which an ICC profile records.");
+            if (s_opts.tf.type == TransferFunction::Gamma)
+                ImGui::PE::SliderFloat("Gamma", &s_opts.tf.gamma, 0.1f, 5.f, "%.3f", 0,
+                                       "When using a gamma transfer function, this is the gamma value to use.");
+        }
 
         ImGui::PE::Checkbox(
             "Lossless", &s_opts.lossless,
@@ -633,13 +686,21 @@ WebPSaveOptions *webp_parameters_gui()
         ImGui::PE::SliderFloat("Quality", &s_opts.quality, 1, 100, "%.3f", 0, "Quality level for lossy compression.");
         ImGui::EndDisabled();
 
+        if (reset_entry())
+            s_opts = WebPSaveOptions{};
+
         ImGui::PE::End();
     }
 
-    if (ImGui::Button("Reset options to defaults"))
-        s_opts = WebPSaveOptions{};
-
+    ctx.hdr               = is_hdr_encoding(s_opts.tf);
+    ctx.records_primaries = ICCProfile::can_label(s_opts.tf); //< in an ICC profile
     return &s_opts;
 }
 
 #endif
+
+bool webp_offers_tf(TransferFunction tf)
+{
+    // any transfer function an ICC profile names, and sRGB, which needs none
+    return tf.type == TransferFunction::sRGB || ICCProfile::can_label(tf);
+}

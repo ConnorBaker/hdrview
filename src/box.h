@@ -11,8 +11,8 @@
 #include <iostream>
 #include <limits> // for numeric_limits
 
-//! Represents a bounded interval in higher dimensions.
-/*!
+/// Represents a bounded interval in higher dimensions.
+/**
     Box is an N-D interval.
 */
 template <typename Vec_, typename Value_, int Dims_>
@@ -24,8 +24,8 @@ public:
     using Vec                 = Vec_;
     using BoxT                = Box<Vec, Value, Dims>;
 
-    Vec min; //!< The lower-bound of the interval
-    Vec max; //!< The upper-bound of the interval
+    Vec min; ///< The lower-bound of the interval
+    Vec max; ///< The upper-bound of the interval
 
     //-----------------------------------------------------------------------
     //@{ \name Constructors
@@ -153,41 +153,23 @@ public:
         for (int i = 0; i < Dims; ++i) point[i] = std::min(std::max(point[i], min[i]), max[i]);
         return point;
     }
-    template <bool Inclusive = false>
+    /// Whether \p point lies in the box: in [min, max), as size() counts it, or in [min, max] when \p Closed.
+    template <bool Closed = false>
     bool contains(const Vec &point) const
     {
-        if constexpr (Inclusive)
-        {
-            for (int i = 0; i < Dims; ++i)
-                if (point[i] <= min[i] || point[i] >= max[i])
-                    return false;
-            return true;
-        }
-        else
-        {
-            for (int i = 0; i < Dims; ++i)
-                if (point[i] < min[i] || point[i] > max[i])
-                    return false;
-            return true;
-        }
+        for (int i = 0; i < Dims; ++i)
+            if (point[i] < min[i] || (Closed ? point[i] > max[i] : point[i] >= max[i]))
+                return false;
+        return true;
     }
-    template <bool Inclusive = false>
+    /// Whether the box and \p box share a point, both taken as half-open, or as closed when \p Closed.
+    template <bool Closed = false>
     bool intersects(const BoxT &box) const
     {
-        if constexpr (Inclusive)
-        {
-            for (int i = 0; i < Dims; ++i)
-                if (box.max[i] <= min[i] || box.min[i] >= max[i])
-                    return false;
-            return true;
-        }
-        else
-        {
-            for (int i = 0; i < Dims; ++i)
-                if (box.max[i] < min[i] || box.min[i] > max[i])
-                    return false;
-            return true;
-        }
+        for (int i = 0; i < Dims; ++i)
+            if (Closed ? (box.max[i] < min[i] || box.min[i] > max[i]) : (box.max[i] <= min[i] || box.min[i] >= max[i]))
+                return false;
+        return true;
     }
     Value volume() const
     {
@@ -214,11 +196,6 @@ public:
                 major = i;
         return major;
     }
-    void bounding_sphere(Vec *center, Value *radius) const
-    {
-        *center = center();
-        *radius = intersects(*center) ? (*center - max).length() : 0.0f;
-    }
     //@}
 
     //-----------------------------------------------------------------------
@@ -244,6 +221,10 @@ public:
 template <typename Vec, typename Value, int Dims>
 inline std::ostream &operator<<(std::ostream &o, const Box<Vec, Value, Dims> &b)
 {
+    // linalg.h scopes its vec/mat operator<< overloads inside linalg::ostream_overloads, so including it does
+    // not inject them into a consumer's ADL lookup. Opt in here, scoped to this function body, so b.min/b.max
+    // stream whether or not the calling translation unit has opted in itself.
+    using namespace linalg::ostream_overloads;
     return o << "[(" << b.min << "),(" << b.max << ")]";
 }
 

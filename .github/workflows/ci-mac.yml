@@ -17,6 +17,13 @@ on:
       - "**-mac.yml"
   workflow_dispatch:
 
+concurrency:
+  # Cancel superseded runs on a branch: head_ref for pull requests, ref_name for pushes, since a push
+  # reports refs/heads/<name> where a pull_request puts the bare name in head_ref. master is grouped per
+  # commit instead, so every commit landing there builds.
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}${{ github.ref == 'refs/heads/master' && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 env:
   CPM_SOURCE_CACHE: ${{ github.workspace }}/cpm_modules
 
@@ -28,26 +35,16 @@ jobs:
       fail-fast: false
       matrix:
         config:
-          # macos-14 is an arm64 runner
-          - {
-              name: "macOS 14 universal",
-              os: macos-14,
-              preset: "macos-universal",
-            }
+          # macos-15 and macos-26 are arm64 runners, macos-26-intel an Intel one
           - {
               name: "macOS 15 universal",
               os: macos-15,
               preset: "macos-universal",
             }
           - {
-              name: "macOS 14 Apple Silicon CPM",
-              os: macos-14,
-              preset: "macos-arm64-cpm",
-            }
-          - {
-              name: "macOS 14 Apple Silicon Local",
-              os: macos-14,
-              preset: "macos-arm64-local",
+              name: "macOS 26 universal",
+              os: macos-26,
+              preset: "macos-universal",
             }
           - {
               name: "macOS 15 Apple Silicon CPM",
@@ -60,13 +57,27 @@ jobs:
               preset: "macos-arm64-local",
             }
           - {
-              name: "macOS 15 Intel CPM",
-              os: macos-15-intel,
+              name: "macOS 26 Apple Silicon CPM",
+              os: macos-26,
+              preset: "macos-arm64-cpm",
+              # The one combo that builds and runs hdrview_tests (Release only). -cpm/-universal presets always
+              # fetch OpenEXR/PNG from source, which is what the vendored-test-image tests in
+              # tests/test_exr_io.cpp and tests/test_png_io.cpp compile against.
+              run_tests: true,
+            }
+          - {
+              name: "macOS 26 Apple Silicon Local",
+              os: macos-26,
+              preset: "macos-arm64-local",
+            }
+          - {
+              name: "macOS 26 Intel CPM",
+              os: macos-26-intel,
               preset: "macos-x86_64-cpm",
             }
           - {
-              name: "macOS 15 Intel Local",
-              os: macos-15-intel,
+              name: "macOS 26 Intel Local",
+              os: macos-26-intel,
               preset: "macos-x86_64-local",
             }
 
@@ -74,27 +85,66 @@ jobs:
 
     steps:
       - name: Install dependencies
-        run: brew install --quiet ninja create-dmg dylibbundler jpeg-xl libjpeg-turbo little-cms2 libultrahdr libheif zlib libpng imath openexr cli11 spdlog fmt aom libde265 x265 libexif libraw openjpeg openh264
+        run: brew install --quiet ninja create-dmg dylibbundler libjpeg-turbo little-cms2 zlib aom dav1d libde265 x265 openjpeg openh264
 
-      - uses: actions/checkout@v4
+      # CPM fetches the packages below from source for -cpm/-universal presets, so installing them via Homebrew
+      # there breaks the build: on Intel runners /usr/local/include is one of AppleClang's default header search
+      # locations (unlike /opt/homebrew on Apple Silicon), and the Homebrew headers then shadow CPM's fetched
+      # copies mid-build (incomplete-type and ABI-mismatch failures, seen with jpeg-xl and spdlog/fmt). Only
+      # -local presets, which set CPM_USE_LOCAL_PACKAGES=ON, want these from Homebrew.
+      - name: Install dependencies also built by CPM (local presets only)
+        if: contains(matrix.config.preset, 'local')
+        run: brew install --quiet jpeg-xl libultrahdr libheif libpng imath openexr cli11 spdlog fmt libexif libraw
+
+      # The image comes with Homebrew's brotli, whose headers in /usr/local/include, the first directory an Intel
+      # runner's compiler searches by default, reach the build of the newer copy libjxl bundles. Unlinking takes them
+      # out of the prefix and leaves the copy Homebrew's git loads through its curl, as release.yml does.
+      - name: Unlink the runner's brotli (Intel, non-local presets)
+        if: contains(matrix.config.os, 'intel') && !contains(matrix.config.preset, 'local')
+        run: |
+          if brew list --formula -1 | grep -qx brotli; then brew unlink brotli; fi
+
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
-      - uses: actions/cache@v4
+      # One copy of the sources serves every job here: they depend on neither the preset nor the build type, and
+      # a -local preset fetches a subset of a -cpm one. Only the job building the tests, which fetches all of
+      # them, saves it; a copy per job would fill the repository's 10 GB of caches and evict every ccache.
+      #
+      # path and hashFiles avoid a workspace-root "**", which would walk into build/'s CPack staging symlink
+      # and every installed Xcode SDK. cpm_modules is always at the workspace root (CPM_SOURCE_CACHE above).
+      - name: Restore CPM sources
+        id: cpm-sources
+        uses: actions/cache/restore@v5
         with:
-          path: "**/cpm_modules"
-          key: ${{ github.workflow }}-cpm-modules-${{ hashFiles('**/CMakeLists.txt', '**/*.cmake') }}
+          path: "cpm_modules"
+          key: ${{ github.workflow }}-cpm-modules-${{ hashFiles('CMakeLists.txt', 'cmake/**/*.cmake') }}
+          restore-keys: |
+            ${{ github.workflow }}-cpm-modules-
 
       # Setup caching of build artifacts to reduce total build time (only Linux and MacOS)
       - name: ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+        uses: hendrikmuhs/ccache-action@v1.2.23
         with:
           key: ${{ matrix.config.os }}-${{ matrix.config.preset }}-${{ matrix.buildtype }}
 
       - name: Configure CMake
         run: |
-          cmake --preset ${{ matrix.config.preset }} -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          EXTRA_FLAGS=""
+          if [ "${{ matrix.config.run_tests }}" = "true" ] && [ "${{ matrix.buildtype }}" = "Release" ]; then
+            EXTRA_FLAGS="-DHDRVIEW_BUILD_TESTS=ON"
+          fi
+          cmake --preset ${{ matrix.config.preset }} -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache $EXTRA_FLAGS
 
+
+      # right after configuring, when the sources are complete, so they are saved even if the build fails
+      - name: Save CPM sources
+        if: matrix.config.run_tests == true && matrix.buildtype == 'Release' && steps.cpm-sources.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: "cpm_modules"
+          key: ${{ steps.cpm-sources.outputs.cache-primary-key }}
       - name: Build
         run: |
           BUILDTYPE_LOWER=$(echo "${{ matrix.buildtype }}" | tr '[:upper:]' '[:lower:]')
@@ -103,6 +153,11 @@ jobs:
       - name: Checking that HDRView runs
         run: |
           ${{github.workspace}}/build/${{ matrix.config.preset }}/${{ matrix.buildtype }}/HDRView.app/Contents/MacOS/HDRView --help
+
+      - name: Run unit tests
+        if: matrix.config.run_tests == true && matrix.buildtype == 'Release'
+        working-directory: ${{ github.workspace }}/build/${{ matrix.config.preset }}
+        run: ctest -C ${{ matrix.buildtype }} --output-on-failure
 
       - name: Package with CPack
         working-directory: ${{github.workspace}}/build/${{ matrix.config.preset }}
@@ -124,13 +179,13 @@ jobs:
           done
 
       - name: Archive dmg (macOS)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: HDRView-${{ matrix.config.os }}-${{ matrix.config.preset }}-${{ matrix.buildtype }}.dmg
           path: ${{ github.workspace }}/build/${{ matrix.config.preset }}/HDRView-*.dmg
 
       - name: Archive build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: build-artifacts-${{ matrix.config.os }}-${{ matrix.config.preset }}-${{ matrix.buildtype }}
           path: |
