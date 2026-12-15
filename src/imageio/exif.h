@@ -8,6 +8,7 @@
 
 #include "json.h"
 #include <cstdint>
+#include <optional>
 
 json        entry_to_json(void *entry, int boi, unsigned int ifd_idx_i = 0);
 json        exif_to_json(const uint8_t *data_ptr, size_t data_size);
@@ -31,6 +32,12 @@ public:
     const uint8_t *data() const;
 
     json to_json() const;
+
+    /// Value of Apple maker-note tag \p wanted_tag, or nullopt if it is absent or not numeric.
+    /**
+        libexif has no decoder for Apple's maker note, so these tags never reach the ordinary EXIF accessors.
+    */
+    std::optional<double> apple_makernote_value(uint16_t wanted_tag) const;
 
 private:
     struct Impl;

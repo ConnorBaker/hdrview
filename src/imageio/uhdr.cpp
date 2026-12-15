@@ -5,12 +5,18 @@
 //
 
 #include "uhdr.h"
-#include "app.h"
 #include "colorspace.h"
 #include "exif.h"
+#include "gainmap.h"
+#include "hdr_metadata.h"
 #include "image.h"
+#include "imageio/alpha.h"
+#include "imageio/image_loader.h"
+#include "imageio/streams.h"
 #include "imgui.h"
+#include "save_options.h"
 #include "timer.h"
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -19,7 +25,6 @@
 #include <spdlog/fmt/fmt.h>
 #include <stdexcept>
 
-#include "fonts.h"
 #include "icc.h"
 #include "imgui_ext.h"
 
@@ -27,13 +32,13 @@ using namespace std;
 
 struct UHDRSaveOptions
 {
-    float gain              = 1.f;
     int   quality           = 95;
     int   gainmap_quality   = 95;
-    bool  use_multi_channel = false;
+    bool  use_multi_channel = true; ///< a gain per color channel, which a rendition clipped per channel needs
     int   gainmap_scale     = 1;
     float gainmap_gamma     = 1.f;
     int   preset            = 1;
+    int   sdr_base          = 0; ///< 0: HDRView's SDR rendition of the view, 1: libultrahdr's tone map
 };
 
 static UHDRSaveOptions s_opts;
@@ -52,16 +57,14 @@ vector<ImagePtr> load_uhdr_image(istream &is, string_view filename, const ImageL
     throw runtime_error("UltraHDR support not enabled in this build.");
 }
 
-void save_uhdr_image(const Image &img, ostream &os, const string_view filename, float gain, float base_quality,
-                     float gainmap_quality, bool use_multi_channel_gainmap, int gainmap_scale_factor,
-                     float gainmap_gamma)
+void save_uhdr_image(const Image &, ostream &, string_view, int, int, bool, int, float, const Image *)
 {
     throw runtime_error("UltraHDR support not enabled in this build.");
 }
 
-UHDRSaveOptions *uhdr_parameters_gui() { return &s_opts; }
+UHDRSaveOptions *uhdr_parameters_gui(SaveContext &) { return &s_opts; }
 
-void save_uhdr_image(const Image &img, std::ostream &os, std::string_view filename, const UHDRSaveOptions *params)
+void save_uhdr_image(const Image &, std::ostream &, std::string_view, const UHDRSaveOptions *, const Image *)
 {
     throw runtime_error("UltraHDR support not enabled in this build.");
 }
@@ -101,56 +104,20 @@ json get_uhdr_info()
 
 bool is_uhdr_image(istream &is) noexcept
 {
-    if (!is.good())
-        return false;
-
     bool ret = false;
     try
     {
-        // calculate size of stream
-        is.seekg(0, ios::end);
-        size_t size = (size_t)is.tellg();
-        is.seekg(0, ios::beg);
-        if (size <= 0)
-            throw invalid_argument{"Stream is empty"};
-
-        // allocate memory to store contents of file and read it in
-        unique_ptr<char[]> data(new char[size]);
-        is.read(reinterpret_cast<char *>(data.get()), size);
-
-        if ((size_t)is.gcount() != size)
-            throw invalid_argument{
-                fmt::format("Failed to read : {} bytes, read : {} bytes", size, (size_t)is.gcount())};
-
-        // we could just call ::is_uhdr_image now, but we want to report the error in case this is not a uhdr image
-        return ::is_uhdr_image(data.get(), (int)size);
-
-        // auto throw_if_error = [](uhdr_error_info_t status)
-        // {
-        //     if (status.error_code != UHDR_CODEC_OK)
-        //         throw invalid_argument(fmt::format("UltraHDR: Error decoding image: {}", status.detail));
-        // };
-
-        // using Decoder = unique_ptr<uhdr_codec_private_t, decltype(&uhdr_release_decoder)>;
-        // auto decoder  = Decoder{uhdr_create_decoder(), &uhdr_release_decoder};
-
-        // uhdr_compressed_image_t compressed_image{
-        //     data.get(),          /**< Pointer to a block of data to decode */
-        //     size,                /**< size of the data buffer */
-        //     size,                /**< maximum size of the data buffer */
-        //     UHDR_CG_UNSPECIFIED, /**< Color Gamut */
-        //     UHDR_CT_UNSPECIFIED, /**< Color Transfer */
-        //     UHDR_CR_UNSPECIFIED  /**< Color Range */
-        // };
-
-        // throw_if_error(uhdr_dec_set_image(decoder.get(), &compressed_image));
-        // throw_if_error(uhdr_dec_probe(decoder.get()));
-
-        // ret = true;
+        // an Ultra HDR image is a JPEG, so rule out everything else before reading the whole file
+        unsigned char soi[3] = {};
+        if (is.read(reinterpret_cast<char *>(soi), sizeof(soi)) && soi[0] == 0xFF && soi[1] == 0xD8 && soi[2] == 0xFF)
+        {
+            // libultrahdr copies the data and only reads it
+            const StreamBytes data{is};
+            ret = ::is_uhdr_image(const_cast<uint8_t *>(data.data()), (int)data.size());
+        }
     }
     catch (...)
     {
-        // spdlog::debug("Cannot load image with UltraHDR: {}", e.what());
         ret = false;
     }
 
@@ -176,35 +143,36 @@ vector<ImagePtr> load_uhdr_image(istream &is, string_view filename, const ImageL
     };
 
     {
-        // calculate size of stream
-        is.seekg(0, ios::end);
-        size_t size = (size_t)is.tellg();
-        is.seekg(0, ios::beg);
-        if (size <= 0)
+        const StreamBytes data{is};
+        if (data.size() == 0)
             throw invalid_argument{fmt::format("File '{}' is empty", filename)};
 
-        // allocate memory to store contents of file and read it in
-        unique_ptr<char[]> data(new char[size]);
-        is.read(reinterpret_cast<char *>(data.get()), size);
-
-        if ((size_t)is.gcount() != size)
-            throw invalid_argument{
-                fmt::format("Failed to read : {} bytes, read : {} bytes", size, (size_t)is.gcount())};
-
+        // libultrahdr copies the data and only reads it
         uhdr_compressed_image_t compressed_image{
-            data.get(),          /**< Pointer to a block of data to decode */
-            size,                /**< size of the data buffer */
-            size,                /**< maximum size of the data buffer */
-            UHDR_CG_UNSPECIFIED, /**< Color Gamut */
-            UHDR_CT_UNSPECIFIED, /**< Color Transfer */
-            UHDR_CR_UNSPECIFIED  /**< Color Range */
+            const_cast<uint8_t *>(data.data()), /**< Pointer to a block of data to decode */
+            data.size(),                        /**< size of the data buffer */
+            data.size(),                        /**< maximum size of the data buffer */
+            UHDR_CG_UNSPECIFIED,                /**< Color Gamut */
+            UHDR_CT_UNSPECIFIED,                /**< Color Transfer */
+            UHDR_CR_UNSPECIFIED                 /**< Color Range */
         };
         throw_if_error(uhdr_dec_set_image(decoder.get(), &compressed_image));
         throw_if_error(uhdr_dec_set_out_color_transfer(decoder.get(), UHDR_CT_LINEAR));
+
+        // libultrahdr applies the gain map itself, so hand it the target headroom; left unset it
+        // reconstructs the map in full
+        if (std::isfinite(opts.gainmap_headroom))
+        {
+            const float boost = std::max(std::exp2(opts.gainmap_headroom), 1.f);
+            spdlog::info("Limiting gain map reconstruction to {:.3f} stops ({:.3f}x).", opts.gainmap_headroom, boost);
+            throw_if_error(uhdr_dec_set_out_max_display_boost(decoder.get(), boost));
+        }
         throw_if_error(uhdr_dec_set_out_img_format(decoder.get(), UHDR_IMG_FMT_64bppRGBAHalfFloat));
         throw_if_error(uhdr_dec_probe(decoder.get()));
         spdlog::debug("base image: {}x{}", uhdr_dec_get_image_width(decoder.get()),
                       uhdr_dec_get_image_height(decoder.get()));
+        check_image_dimensions(uhdr_dec_get_image_width(decoder.get()), uhdr_dec_get_image_height(decoder.get()),
+                               "Ultra HDR");
         throw_if_error(uhdr_decode(decoder.get()));
         // going out of scope deallocates contents of data
     }
@@ -221,9 +189,9 @@ vector<ImagePtr> load_uhdr_image(istream &is, string_view filename, const ImageL
 
     int2 size = int2(decoded_image->w, decoded_image->h);
 
-    auto image                = make_shared<Image>(size, 4);
-    image->filename           = filename;
-    image->alpha_type         = AlphaType_Straight;
+    auto image      = make_shared<Image>(size, 4);
+    image->filename = filename;
+    image->set_transparency(TransparencyType_Straight, transparency_override_of(opts));
     image->metadata["loader"] = "libuhdr";
 
     if (auto md = uhdr_dec_get_gainmap_metadata(decoder.get()))
@@ -322,12 +290,22 @@ vector<ImagePtr> load_uhdr_image(istream &is, string_view filename, const ImageL
     const uhdr_mem_block_t *icc_data = uhdr_dec_get_icc(decoder.get());
     if (icc_data && icc_data->data && icc_data->data_sz > 0)
     {
-        spdlog::debug("Found ICC data of size {} bytes", icc_data->data_sz);
-        // HACK: for the same file the icc size reported by libuhdr is 14 bytes larger than what libjpeg reports and is
-        // able to successfully load. Skipping it seems to extract an ICC profile that we can load. I assume this is
-        // some additional header
-        image->icc_data.assign(reinterpret_cast<uint8_t *>(icc_data->data) + 14,
-                               reinterpret_cast<uint8_t *>(icc_data->data) + icc_data->data_sz);
+        // libuhdr hands back the APP2 marker's whole payload: the "ICC_PROFILE\0" signature, this chunk's
+        // sequence number and the chunk count, and only then the profile. libjpeg-based readers strip that
+        // 14-byte header, so the sizes the two report for one file differ by it.
+        //
+        // libuhdr keeps only the first such marker, so a profile split across several arrives truncated;
+        // ICCProfile then rejects it and the file falls back to its CICP-derived gamut, handled above.
+        static constexpr uint8_t icc_sig[]  = {'I', 'C', 'C', '_', 'P', 'R', 'O', 'F', 'I', 'L', 'E', '\0'};
+        static constexpr size_t  icc_hdr_sz = sizeof(icc_sig) + 2;
+
+        auto         bytes = reinterpret_cast<const uint8_t *>(icc_data->data);
+        const size_t skip =
+            (icc_data->data_sz > icc_hdr_sz && memcmp(bytes, icc_sig, sizeof(icc_sig)) == 0) ? icc_hdr_sz : 0;
+
+        spdlog::debug("Found ICC data of size {} bytes, {} of which is APP2 header", icc_data->data_sz, skip);
+
+        image->icc_data.assign(bytes + skip, bytes + icc_data->data_sz);
         image->metadata["color profile"] = ICCProfile(image->icc_data).description();
     }
 
@@ -335,7 +313,7 @@ vector<ImagePtr> load_uhdr_image(istream &is, string_view filename, const ImageL
         Timer timer;
 
         // copy half-float pixel data into a float buffer first
-        std::vector<float> pixels(size.x * size.y * 4);
+        std::vector<float> pixels((size_t)size.x * size.y * 4);
         parallel_for(
             blocked_range<int>(0, size.y, 512),
             [pixels_ptr = pixels.data(), half_data = reinterpret_cast<half *>(decoded_image->planes[UHDR_PLANE_PACKED]),
@@ -383,89 +361,94 @@ vector<ImagePtr> load_uhdr_image(istream &is, string_view filename, const ImageL
          gainmap->fmt != UHDR_IMG_FMT_24bppRGB888))
         return {image};
 
-    // otherwise, extract the gain map as a separate channel group
+    if (!opts.gainmap_renditions)
+        return {image};
 
-    int num_components =
+    // otherwise, keep the gain map as its own channel group. Only the gain map: libuhdr applies the
+    // map inside its own decoder and returns just the result, so unlike HDRView's own gain-map paths
+    // this one never has the base rendition to keep.
+
+    const int num_components =
         gainmap->fmt == UHDR_IMG_FMT_32bppRGBA8888 ? 4 : (gainmap->fmt == UHDR_IMG_FMT_24bppRGB888 ? 3 : 1);
 
-    if (num_components == 1)
-        image->channels.emplace_back("gainmap.Y", size);
-    if (num_components >= 3)
     {
-        image->channels.emplace_back("gainmap.R", size);
-        image->channels.emplace_back("gainmap.G", size);
-        image->channels.emplace_back("gainmap.B", size);
-    }
-    if (num_components == 4)
-        image->channels.emplace_back("gainmap.A", size);
-
-    {
-        auto  byte_data = reinterpret_cast<uint8_t *>(gainmap->planes[UHDR_PLANE_PACKED]);
-        int   stride_y  = gainmap->stride[UHDR_PLANE_PACKED] * num_components;
         Timer timer;
-        for (int c = 0; c < num_components; ++c)
-            image->channels[4 + c].copy_from_interleaved(
-                byte_data, gainmap->w, gainmap->h, num_components, c, [](uint8_t v) { return dequantize_full(v); },
-                stride_y);
+
+        GainmapImage gm;
+        gm.size     = gainmap_size;
+        gm.channels = num_components;
+        gm.pixels.resize((size_t)gainmap_size.x * gainmap_size.y * num_components);
+
+        const auto byte_data = reinterpret_cast<const uint8_t *>(gainmap->planes[UHDR_PLANE_PACKED]);
+        const int  stride_y  = gainmap->stride[UHDR_PLANE_PACKED] * num_components;
+        for (int y = 0; y < gainmap_size.y; ++y)
+            for (int x = 0; x < gainmap_size.x; ++x)
+                for (int c = 0; c < num_components; ++c)
+                    gm.pixels[((size_t)y * gainmap_size.x + x) * num_components + c] =
+                        dequantize_full(byte_data[(size_t)y * stride_y + x * num_components + c]);
+
+        // libuhdr has already applied the map to produce the pixels above, so these channels exist to
+        // be inspected. They keep the file's own encoding: an ISO 21496-1 map is not sRGB-encoded, and
+        // linearizing it as if it were would misreport every value.
+        append_gainmap_channels(*image, resample_gainmap(gm, size, false));
 
         spdlog::debug("Copying gainmap data took: {} seconds.", (timer.elapsed() / 1000.f));
-    }
-
-    // resize the data in the channels if necessary
-    if (gainmap_size.x < size.x && gainmap_size.y < size.y)
-    {
-        int xs = size.x / gainmap_size.x;
-        int ys = size.x / gainmap_size.x;
-        spdlog::debug("Resizing gainmap resolution {}x{} by factor {}x{} to match image resolution {}x{}.",
-                      gainmap_size.x, gainmap_size.y, xs, ys, size.x, size.y);
-        for (int c = 0; c < num_components; ++c)
-        {
-            Array2Df tmp = image->channels[4 + c];
-
-            for (int y = 0; y < size.y; ++y)
-                for (int x = 0; x < size.x; ++x) image->channels[4 + c](x, y) = tmp(x / xs, y / ys);
-        }
     }
 
     return {image};
 }
 
-// throws on error
-void save_uhdr_image(const Image &img, std::ostream &os, std::string_view filename, const UHDRSaveOptions *opts)
+namespace
+{
+
+/// The gamut libultrahdr names \p chr by, or BT.709's when it names no gamut those primaries match.
+uhdr_color_gamut_t uhdr_gamut(const std::optional<Chromaticities> &chr)
+{
+    switch (chr ? named_color_gamut(*chr) : ColorGamut_sRGB_BT709)
+    {
+    case ColorGamut_Display_P3_SMPTE432: return UHDR_CG_DISPLAY_P3;
+    case ColorGamut_BT2020_2100: return UHDR_CG_BT_2100;
+    default: return UHDR_CG_BT_709;
+    }
+}
+
+/// \p pixels, \p n channels each, widened to the RGBA libultrahdr's packed formats take, opaque.
+template <typename T>
+std::unique_ptr<T[]> to_rgba(std::unique_ptr<T[]> pixels, int w, int h, int n, T opaque)
+{
+    if (n == 4)
+        return pixels;
+    const size_t num  = size_t(w) * size_t(h);
+    auto         rgba = std::make_unique<T[]>(num * 4);
+    for (size_t i = 0; i < num; ++i)
+    {
+        for (int c = 0; c < 3; ++c) rgba[4 * i + c] = pixels[n * i + c];
+        rgba[4 * i + 3] = opaque;
+    }
+    return rgba;
+}
+
+} // namespace
+
+void save_uhdr_image(const Image &img, std::ostream &os, std::string_view filename, const UHDRSaveOptions *opts,
+                     const Image *sdr_base)
 {
     if (opts == nullptr)
         throw std::invalid_argument("UHDRSaveOptions pointer is null");
 
     Timer timer;
 
-    // get interleaved HDR pixel data
-    int                     w = 0, h = 0, n = 0;
-    std::unique_ptr<half[]> pixels_f16 =
-        img.as_interleaved<half>(&w, &h, &n, opts->gain, TransferFunction::Linear, false, true, true);
-    void *pixels = pixels_f16.get();
+    // in the image's primaries where libultrahdr can name them, else converted to BT.709's
+    const uhdr_color_gamut_t gamut   = uhdr_gamut(img.chromaticities);
+    const bool               convert = gamut == UHDR_CG_BT_709 && img.chromaticities &&
+                                       named_color_gamut(*img.chromaticities) != ColorGamut_sRGB_BT709;
 
+    // the HDR rendition as libultrahdr takes it: linear half floats, 1.0 at SDR white
+    int  w = 0, h = 0, n = 0;
+    auto hdr = img.as_interleaved<half>(&w, &h, &n, TransferFunction::Linear, false, true, convert);
     if (n != 3 && n != 4)
         throw invalid_argument("Can only save images with 3 or 4 channels in UltraHDR right now.");
-
-    // The UHDR API expects a packed RGBA half-float buffer for UHDR_IMG_FMT_64bppRGBAHalfFloat.
-    // If we were given only RGB (n==3) expand to RGBA and set alpha to 1.0.
-    if (n == 3)
-    {
-        const size_t       npixels = size_t(w) * size_t(h);
-        unique_ptr<half[]> expanded_rgba(new half[npixels * 4]);
-        auto               src = pixels_f16.get();
-        for (size_t i = 0; i < npixels; ++i)
-        {
-            expanded_rgba[4 * i + 0] = src[3 * i + 0];
-            expanded_rgba[4 * i + 1] = src[3 * i + 1];
-            expanded_rgba[4 * i + 2] = src[3 * i + 2];
-            expanded_rgba[4 * i + 3] = half(1.0f); // opaque alpha
-        }
-        pixels_f16.swap(expanded_rgba);
-        pixels = pixels_f16.get();
-
-        n = 4; // Treat as 4-channel data from now on
-    }
+    hdr = to_rgba(std::move(hdr), w, h, n, half(1.f));
 
     auto throw_if_error = [](uhdr_error_info_t status)
     {
@@ -476,68 +459,87 @@ void save_uhdr_image(const Image &img, std::ostream &os, std::string_view filena
     using Encoder = unique_ptr<uhdr_codec_private_t, decltype(&uhdr_release_encoder)>;
     auto encoder  = Encoder{uhdr_create_encoder(), &uhdr_release_encoder};
 
-    uhdr_raw_image_t raw_image{
-        UHDR_IMG_FMT_64bppRGBAHalfFloat, /**< Image Format */
-        UHDR_CG_BT_709,                  /**< Color Gamut */
-        UHDR_CT_LINEAR,                  /**< Color Transfer */
-        UHDR_CR_FULL_RANGE,              /**< Color Range */
-        (unsigned)w,                     /**< Stored image width */
-        (unsigned)h,                     /**< Stored image height */
-        {pixels, nullptr, nullptr},      /**< pointer to the top left pixel for each plane */
-        {(unsigned)w, 0u, 0u}            /**< stride in pixels between rows for each plane */
-    };
+    uhdr_raw_image_t hdr_image{UHDR_IMG_FMT_64bppRGBAHalfFloat,
+                               gamut,
+                               UHDR_CT_LINEAR,
+                               UHDR_CR_FULL_RANGE,
+                               (unsigned)w,
+                               (unsigned)h,
+                               {hdr.get(), nullptr, nullptr},
+                               {(unsigned)w, 0u, 0u}};
+    throw_if_error(uhdr_enc_set_raw_image(encoder.get(), &hdr_image, UHDR_HDR_IMG));
 
-    throw_if_error(uhdr_enc_set_raw_image(encoder.get(), &raw_image, UHDR_HDR_IMG));
+    // the SDR base, as the view shows it at SDR white; without one, libultrahdr tone-maps the HDR rendition
+    std::unique_ptr<uint8_t[]> sdr;
+    uhdr_raw_image_t           sdr_image{};
+    if (sdr_base && opts->sdr_base == 0)
+    {
+        int sw = 0, sh = 0, sn = 0;
+        sdr = sdr_base->as_interleaved<uint8_t>(&sw, &sh, &sn, TransferFunction::sRGB, true, true, convert);
+        if (sw != w || sh != h || (sn != 3 && sn != 4))
+            throw invalid_argument("UltraHDR: the SDR rendition does not match the HDR one.");
+        sdr       = to_rgba(std::move(sdr), w, h, sn, uint8_t(255));
+        sdr_image = {UHDR_IMG_FMT_32bppRGBA8888,
+                     gamut,
+                     UHDR_CT_SRGB,
+                     UHDR_CR_FULL_RANGE,
+                     (unsigned)w,
+                     (unsigned)h,
+                     {sdr.get(), nullptr, nullptr},
+                     {(unsigned)w, 0u, 0u}};
+        throw_if_error(uhdr_enc_set_raw_image(encoder.get(), &sdr_image, UHDR_SDR_IMG));
+    }
+
+    // The gain map's boosts run from 1 to the peak the HDR rendition was made for, and no further, since the HDR
+    // rendition is never darker than the SDR one. Left to itself, libultrahdr spans whatever ratios it meets, offset
+    // by only 1e-7: a black pixel that dither lifts by one code value in the SDR base asks for 14 stops below 1,
+    // spreading the map's 8 bits over more than three times the range they need.
+    if (const auto md = mastering_display(img.metadata.value("header", json::object())); md && md->max_nits > 0.f)
+    {
+        const float peak = std::clamp(md->max_nits, HDR_REFERENCE_WHITE_NITS, 10000.f);
+        throw_if_error(uhdr_enc_set_target_display_peak_brightness(encoder.get(), peak));
+        throw_if_error(uhdr_enc_set_min_max_content_boost(encoder.get(), 1.f, peak / HDR_REFERENCE_WHITE_NITS));
+    }
+
     throw_if_error(uhdr_enc_set_quality(encoder.get(), opts->quality, UHDR_BASE_IMG));
     throw_if_error(uhdr_enc_set_quality(encoder.get(), opts->gainmap_quality, UHDR_GAIN_MAP_IMG));
     throw_if_error(uhdr_enc_set_using_multi_channel_gainmap(encoder.get(), opts->use_multi_channel));
     throw_if_error(uhdr_enc_set_gainmap_scale_factor(encoder.get(), opts->gainmap_scale));
     throw_if_error(uhdr_enc_set_gainmap_gamma(encoder.get(), opts->gainmap_gamma));
-    throw_if_error(uhdr_enc_set_preset(encoder.get(), UHDR_USAGE_BEST_QUALITY));
+    throw_if_error(
+        uhdr_enc_set_preset(encoder.get(), opts->preset == 0 ? UHDR_USAGE_REALTIME : UHDR_USAGE_BEST_QUALITY));
 
     throw_if_error(uhdr_encode(encoder.get()));
 
-    auto output = uhdr_get_encoded_stream(encoder.get()); // freed by decoder destructor
+    auto output = uhdr_get_encoded_stream(encoder.get()); // owned by the encoder
 
     os.write(static_cast<char *>(output->data), output->data_sz);
     spdlog::info("Writing UltraHDR image to \"{}\" took: {} seconds.", filename, (timer.elapsed() / 1000.f));
 }
 
-void save_uhdr_image(const Image &img, ostream &os, const string_view filename, float gain, int base_quality,
-                     int gainmap_quality, bool use_multi_channel_gainmap, int gainmap_scale_factor, float gainmap_gamma)
+void save_uhdr_image(const Image &img, ostream &os, const string_view filename, int base_quality, int gainmap_quality,
+                     bool use_multi_channel_gainmap, int gainmap_scale_factor, float gainmap_gamma,
+                     const Image *sdr_base)
 {
-    UHDRSaveOptions opts = {
-        gain, base_quality, gainmap_quality, use_multi_channel_gainmap, gainmap_scale_factor, gainmap_gamma,
-    };
-
-    save_uhdr_image(img, os, filename, &opts);
+    UHDRSaveOptions opts;
+    opts.quality           = base_quality;
+    opts.gainmap_quality   = gainmap_quality;
+    opts.use_multi_channel = use_multi_channel_gainmap;
+    opts.gainmap_scale     = gainmap_scale_factor;
+    opts.gainmap_gamma     = gainmap_gamma;
+    opts.sdr_base          = sdr_base ? 0 : 1;
+    save_uhdr_image(img, os, filename, &opts, sdr_base);
 }
 
-UHDRSaveOptions *uhdr_parameters_gui()
+UHDRSaveOptions *uhdr_parameters_gui(SaveContext &ctx)
 {
-    if (ImGui::PE::Begin("UltraHDR Save Options",
-                         ImGuiTableFlags_Resizable | ImGuiTableFlags_NoBordersInBodyUntilResize))
+    if (begin_options_table(ctx))
     {
-        ImGui::TableSetupColumn("one", ImGuiTableColumnFlags_None);
-        ImGui::TableSetupColumn("two", ImGuiTableColumnFlags_WidthStretch);
 
-        // Gain
-        ImGui::PE::Entry(
-            "Gain",
-            [&]
-            {
-                ImGui::BeginGroup();
-                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::IconButtonSize().x -
-                                        ImGui::GetStyle().ItemInnerSpacing.x);
-                auto changed = ImGui::SliderFloat("##Gain", &s_opts.gain, 0.1f, 10.0f);
-                ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
-                if (ImGui::IconButton(ICON_MY_EXPOSURE))
-                    s_opts.gain = exp2f(hdrview()->exposure());
-                ImGui::Tooltip("Set gain from the current viewport exposure value.");
-                ImGui::EndGroup();
-                return changed;
-            },
-            "Multiply the pixels by this value before saving.");
+        ImGui::PE::Combo("SDR base", &s_opts.sdr_base, "HDRView's rendition\0libultrahdr's tone map\0", 2,
+                         "The SDR image every reader shows, which the gain map brightens on an HDR display.\n\n"
+                         "HDRView's rendition: the view as it looks at SDR white.\n"
+                         "libultrahdr's tone map: libultrahdr's own tone mapping of the HDR rendition.");
 
         // Base quality
         ImGui::PE::SliderInt("Quality", &s_opts.quality, 1, 100, "%d", 0,
@@ -566,12 +568,15 @@ UHDRSaveOptions *uhdr_parameters_gui()
             ImGui::PE::TreePop();
         }
 
+        if (reset_entry())
+            s_opts = UHDRSaveOptions{};
+
         ImGui::PE::End();
     }
 
-    if (ImGui::Button("Reset options to defaults"))
-        s_opts = UHDRSaveOptions{};
-
+    ctx.hdr               = true;
+    ctx.records_primaries = true; //< BT.709, Display P3 or BT.2100, else converted to BT.709's
+    ctx.sdr_base          = s_opts.sdr_base == 0;
     return &s_opts;
 }
 

@@ -1,5 +1,7 @@
 name: Publish to releases and github.io website
 
+# A run from a tag publishes; one dispatched from a branch is a dry run, which builds and checks everything and
+# leaves the packages as workflow artifacts instead.
 on:
   push:
     tags:
@@ -20,49 +22,76 @@ jobs:
       fail-fast: false
       matrix:
         config:
-          # macos-14 is an arm64 runner
+          # macos-26 is an arm64 runner, macos-26-intel an Intel one
           - {
               name: "macOS Apple Silicon",
-              os: macos-14,
+              os: macos-26,
               preset: "macos-arm64-cpm",
               flags: "-DHDRVIEW_ENABLE_HEIC=OFF -DHDRVIEW_ENABLE_AVCI=OFF",
             }
           - {
               name: "macOS Intel",
-              os: macos-15-intel,
+              os: macos-26-intel,
               preset: "macos-x86_64-cpm",
               flags: "-DHDRVIEW_ENABLE_HEIC=OFF -DHDRVIEW_ENABLE_AVCI=OFF",
             }
 
     steps:
+      # Tools only, no libraries: a Homebrew bottle requires the macOS it was built on, the runner's, and one
+      # bundled into the app makes the whole app require it. Everything HDRView links is built from source
+      # instead, which check-macos-dmg.sh below holds the DMG to. NASM assembles aom's and dav1d's x86
+      # SIMD code, and meson builds dav1d.
       - name: Install dependencies
-        run: brew install ninja create-dmg dylibbundler jpeg-xl little-cms2 libultrahdr libheif libpng imath cli11 spdlog fmt aom libde265 x265
+        run: brew install ninja create-dmg dylibbundler nasm meson
 
-      - uses: actions/checkout@v4
+      # The runner image comes with some of these installed, which the build would otherwise find and link.
+      # check-macos-dmg.sh names any that this list misses.
+      - name: Remove the runner's libraries
+        run: |
+          installed=$(brew list --formula -1)
+          for lib in aom dav1d libvmaf freetype libpng jpeg-turbo webp libtiff little-cms2 openexr imath libraw \
+                     jpeg-xl highway libheif libde265 x265 openjpeg openjph libultrahdr libexif glfw giflib \
+                     libdeflate; do
+            if grep -qx "$lib" <<<"$installed"; then brew uninstall --ignore-dependencies "$lib"; fi
+          done
+          # brotli is only unlinked: Homebrew's git loads it through Homebrew's curl, and unlinking leaves the copy
+          # they load while taking its headers and libraries out of the prefix a build searches
+          if grep -qx brotli <<<"$installed"; then brew unlink brotli; fi
+
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
       - name: Set version variables
         run: |
-          VERSION="${{ github.ref_name }}"
+          VERSION="${{ github.ref_type == 'tag' && github.ref_name || '' }}"
+          VERSION="${VERSION:-$(git describe --tags --always)}"
           VERSION_NO_V="${VERSION#v}"
           echo "VERSION=$VERSION" >> $GITHUB_ENV
           echo "VERSION_NO_V=$VERSION_NO_V" >> $GITHUB_ENV
 
+      # path and hashFiles avoid a workspace-root "**", which would walk into build/'s CPack staging symlink
+      # and every installed Xcode SDK. cpm_modules is always at the workspace root (CPM_SOURCE_CACHE above).
       - uses: actions/cache@v5
         with:
-          path: "**/cpm_modules"
-          key: ${{ github.workflow }}-cpm-modules-${{ hashFiles('**/CMakeLists.txt', '**/*.cmake') }}
+          path: "cpm_modules"
+          key: ${{ github.workflow }}-cpm-modules-${{ matrix.config.preset }}-${{ hashFiles('CMakeLists.txt', 'cmake/**/*.cmake') }}
+          restore-keys: |
+            ${{ github.workflow }}-cpm-modules-${{ matrix.config.preset }}-
 
       # Setup caching of build artifacts to reduce total build time (only Linux and MacOS)
       - name: ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+        uses: hendrikmuhs/ccache-action@v1.2.23
         with:
           key: ${{ matrix.config.os }}-${{ matrix.config.preset }}
 
+      - name: Build dav1d
+        run: .github/scripts/build-dav1d.sh "$RUNNER_TEMP/dav1d"
+
       - name: Configure CMake
         run: |
-          cmake --preset ${{ matrix.config.preset }} -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache ${{ matrix.config.flags }}
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/dav1d/lib/pkgconfig"
+          cmake --preset ${{ matrix.config.preset }} -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/dav1d" -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache ${{ matrix.config.flags }}
 
       - name: Build
         run: cmake --build --preset ${{ matrix.config.preset }}-release
@@ -90,17 +119,25 @@ jobs:
             fi
           done
 
-      # - name: Archive build artifacts
-      #   uses: actions/upload-artifact@v4
-      #   with:
-      #     name: build-artifacts-${{ matrix.config.os }}-${{ matrix.config.preset }}
-      #     path: |
-      #       ${{github.workspace}}/build/${{ matrix.config.preset }}
+      # The build tree's assets go first: a binary looks for them there before its own bundle, which would hide
+      # any missing from the DMG.
+      - name: Checking the DMG
+        run: |
+          mv build/${{ matrix.config.preset }}/assets build/${{ matrix.config.preset }}/assets.aside
+          .github/scripts/check-macos-dmg.sh build/${{ matrix.config.preset }}/HDRView-*.dmg
+
+      - name: Archive DMG
+        uses: actions/upload-artifact@v6
+        with:
+          name: dmg-${{ matrix.config.preset }}
+          path: ${{github.workspace}}/build/${{ matrix.config.preset }}/HDRView-*.dmg
 
       - name: Release
-        uses: softprops/action-gh-release@v2
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v3
         with:
           files: "${{github.workspace}}/build/${{ matrix.config.preset }}/HDRView-*.dmg"
+          prerelease: ${{ contains(github.ref_name, '-') }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -111,34 +148,43 @@ jobs:
       fail-fast: false
       matrix:
         config:
-          - { name: "Ubuntu 24.04 x86_64", os: ubuntu-24.04, preset: "linux-appimage", arch: "x86_64" }
-          - { name: "Ubuntu 24.04 arm64", os: ubuntu-24.04-arm, preset: "linux-appimage", arch: "arm64" }
+          # The oldest supported Ubuntu LTS: an AppImage bundles no C library, so it runs only where the host's
+          # glibc is at least as new as the build machine's, and the AppImage catalog rejects anything newer.
+          - { name: "Ubuntu 22.04 x86_64", os: ubuntu-22.04, preset: "linux-appimage", arch: "x86_64" }
+          - { name: "Ubuntu 22.04 arm64", os: ubuntu-22.04-arm, preset: "linux-appimage", arch: "arm64" }
 
     steps:
+      # appstream and desktop-file-utils make appimagetool validate the AppImage's metadata
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake xorg-dev libglu1-mesa-dev zlib1g-dev libxrandr-dev ninja-build libglfw3-dev libfreetype-dev libjpeg-dev libimath-dev libopenexr-dev libpng-dev libtiff-dev liblcms2-dev libwebp-dev libraw-dev libheif-dev libaom-dev libde265-dev libx265-dev libjxl-dev libcli11-dev libspdlog-dev libfmt-dev libexif-dev libwayland-dev wayland-protocols
+        run: sudo apt-get update && sudo apt-get install -y cmake xorg-dev libglu1-mesa-dev zlib1g-dev libxrandr-dev ninja-build libglfw3-dev libfreetype-dev libjpeg-dev libpng-dev libtiff-dev liblcms2-dev libwebp-dev libraw-dev libheif-dev libaom-dev libdav1d-dev libde265-dev libx265-dev libcli11-dev libspdlog-dev libfmt-dev libwayland-dev wayland-protocols libxkbcommon-dev libdbus-1-dev libopenh264-dev libopenjp2-7-dev xvfb appstream desktop-file-utils
 
       - name: Install Python dependencies
         run: pip install --upgrade pip && pip install Pillow
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
       - name: Set version variables
         run: |
-          VERSION="${{ github.ref_name }}"
+          VERSION="${{ github.ref_type == 'tag' && github.ref_name || '' }}"
+          VERSION="${VERSION:-$(git describe --tags --always)}"
           VERSION_NO_V="${VERSION#v}"
           echo "VERSION=$VERSION" >> $GITHUB_ENV
           echo "VERSION_NO_V=$VERSION_NO_V" >> $GITHUB_ENV
 
+      # path and hashFiles avoid a workspace-root "**", scoped the same way as the macOS job above.
+      # cpm_modules is always at the workspace root (CPM_SOURCE_CACHE above).
       - uses: actions/cache@v5
         with:
-          path: "**/cpm_modules"
-          key: ${{ github.workflow }}-cpm-modules-${{ hashFiles('**/CMakeLists.txt', '**/*.cmake') }}
+          path: "cpm_modules"
+          key: ${{ github.workflow }}-cpm-modules-${{ matrix.config.preset }}-${{ hashFiles('CMakeLists.txt', 'cmake/**/*.cmake') }}
+          restore-keys: |
+            ${{ github.workflow }}-cpm-modules-${{ matrix.config.preset }}-
 
+      # Setup caching of build artifacts to reduce total build time (only Linux and MacOS)
       - name: ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+        uses: hendrikmuhs/ccache-action@v1.2.23
         with:
           key: ${{ matrix.config.os }}-${{ matrix.config.preset }}
 
@@ -157,17 +203,27 @@ jobs:
         working-directory: ${{github.workspace}}/build/${{ matrix.config.preset }}
         run: cpack -C ${{ env.BUILD_TYPE }} -G External
 
-      # - name: Archive build artifacts
-      #   uses: actions/upload-artifact@v4
-      #   with:
-      #     name: build-artifacts-${{ matrix.config.os }}-${{ matrix.config.preset }}-${{ env.BUILD_TYPE }}
-      #     path: |
-      #       ${{github.workspace}}/build/${{ matrix.config.preset }}/${{ env.BUILD_TYPE }}
+      # verifies the artifact about to be published starts, unlike the build-tree --help check above; see
+      # .github/scripts/check-appimage.sh
+      - name: Checking that the AppImage runs
+        run: xvfb-run -a ${{github.workspace}}/.github/scripts/check-appimage.sh ${{github.workspace}}/build/${{ matrix.config.preset }}/*.appimage
+
+      - name: Archive AppImage
+        uses: actions/upload-artifact@v6
+        with:
+          name: appimage-${{ matrix.config.arch }}
+          path: |
+            ${{github.workspace}}/build/${{ matrix.config.preset }}/*.appimage
+            ${{github.workspace}}/build/${{ matrix.config.preset }}/*.appimage.zsync
 
       - name: Release
-        uses: softprops/action-gh-release@v2
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v3
         with:
-          files: "${{github.workspace}}/build/${{ matrix.config.preset }}/*.appimage"
+          files: |
+            ${{github.workspace}}/build/${{ matrix.config.preset }}/*.appimage
+            ${{github.workspace}}/build/${{ matrix.config.preset }}/*.appimage.zsync
+          prerelease: ${{ contains(github.ref_name, '-') }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -179,21 +235,25 @@ jobs:
       matrix:
         buildtype: [Release]
         config:
-          - { name: "Windows MSVC", os: windows-latest, preset: "windows-msvc" }
+          - { name: "Windows MSVC", os: windows-latest, preset: "windows-msvc", arch: "x86_64" }
+          - { name: "Windows ARM64 MSVC", os: windows-11-arm, preset: "windows-arm64-msvc", arch: "arm64", msvc_arch: "arm64" }
 
     steps:
       - name: Install dependencies
         run: pip install Pillow
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
       - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.config.msvc_arch || 'x64' }}
 
       - name: Set version variables
         run: |
-          $VERSION = "${{ github.ref_name }}"
+          $VERSION = "${{ github.ref_type == 'tag' && github.ref_name || '' }}"
+          if (-not $VERSION) { $VERSION = git describe --tags --always }
           if ($VERSION.StartsWith('v')) {
             $VERSION_NO_V = $VERSION.Substring(1)
           } else {
@@ -221,7 +281,7 @@ jobs:
           cmake -E copy ${{ matrix.buildtype }}/HDRView.exe deploy/
 
       - name: Archive build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: build-artifacts-${{ matrix.config.preset }}-${{ matrix.buildtype }}
           path: |
@@ -231,48 +291,69 @@ jobs:
         uses: thedoctor0/zip-release@0.7.5
         with:
           type: "zip"
-          filename: "HDRView-${{ env.VERSION_NO_V }}-windows.zip"
+          filename: "HDRView-${{ env.VERSION_NO_V }}-windows-${{ matrix.config.arch }}.zip"
           directory: ${{github.workspace}}/build/${{ matrix.config.preset }}/deploy
 
       - name: Release
-        uses: softprops/action-gh-release@v2
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v3
         with:
           files: |
-            ${{github.workspace}}/build/${{ matrix.config.preset }}/deploy/HDRView-${{ env.VERSION_NO_V }}-windows.zip
+            ${{github.workspace}}/build/${{ matrix.config.preset }}/deploy/HDRView-${{ env.VERSION_NO_V }}-windows-${{ matrix.config.arch }}.zip
+          prerelease: ${{ contains(github.ref_name, '-') }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   build_emscripten:
     name: Build and deploy emscripten webapp
-    runs-on: macos-14
+    runs-on: ubuntu-24.04
+    # prerelease tags share ci-emscripten.yml's /dev group (same destination_dir); final releases get their
+    # own, since nothing else touches /release
+    concurrency:
+      group: gh-pages-deploy-${{ contains(github.ref_name, '-') && 'dev' || 'release' }}
 
     steps:
+      # everything the wasm build links is fetched by CPM and compiled by emcc, so only host-side build tools
+      # are needed here, none of the -dev packages the Linux jobs install
       - name: Install dependencies
-        run: |
-          brew install ninja emscripten libpng
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
+      # Placed after the checkout, whose default clean would otherwise wipe actions-cache-folder back out of
+      # the workspace. Pinned, and kept in step with ci-emscripten.yml: this job publishes straight to
+      # gh-pages, so a toolchain regression ships a broken web app. Emscripten 4.0.13 does not build HDRView.
+      - name: Install Emscripten
+        uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: 6.0.8
+          actions-cache-folder: emsdk-cache
+
+      # cpm_modules is always at the workspace root (CPM_SOURCE_CACHE above), so neither path nor hashFiles
+      # needs a "**" that would walk into build/
       - uses: actions/cache@v5
         with:
-          path: "**/cpm_modules"
-          key: ${{ github.workflow }}-cpm-modules-${{ hashFiles('**/CMakeLists.txt', '**/*.cmake') }}
+          path: "cpm_modules"
+          key: ${{ github.workflow }}-cpm-modules-${{ hashFiles('CMakeLists.txt', 'cmake/**/*.cmake') }}
+          restore-keys: |
+            ${{ github.workflow }}-cpm-modules-
 
-      # Setup caching of build artifacts to reduce total build time (only Linux and MacOS)
+      # Caching of build artifacts to reduce total build time. This action only installs ccache and restores
+      # its cache; the compiler-launcher flags on the configure step route emcc through it.
       - name: ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+        uses: hendrikmuhs/ccache-action@v1.2.23
 
       - name: Configure CMake
         run: |
-          emcmake cmake --preset emscripten
+          emcmake cmake --preset emscripten -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build
         run: cmake --build ${{github.workspace}}/build/emscripten --parallel
 
       - name: Archive build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: build-artifacts-emscripten
           path: |
@@ -284,9 +365,40 @@ jobs:
           cmake --install .
           mv deploy/HDRView.html deploy/index.html
 
-      - name: Publish
+      # final releases and prereleases (tags with a SemVer -suffix) each get their own destination_dir, so
+      # peaceiris/actions-gh-pages' default "wipe the deploy scope first" cannot delete the other's files
+
+      - name: Publish final release to /release
+        if: ${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
         uses: peaceiris/actions-gh-pages@v4
         with:
           personal_token: ${{ secrets.GITHUB_TOKEN }}
           publish_branch: gh-pages
+          destination_dir: release
           publish_dir: ${{github.workspace}}/build/emscripten/deploy
+
+      - name: Publish prerelease to /dev
+        if: ${{ github.ref_type == 'tag' && contains(github.ref_name, '-') }}
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          personal_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: gh-pages
+          destination_dir: dev
+          publish_dir: ${{github.workspace}}/build/emscripten/deploy
+
+      # The root is a static redirect to /release/, redeployed each final release. keep_files: true since its
+      # destination_dir is the branch root, unlike the steps above.
+      - name: Stage root redirect
+        if: ${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
+        run: |
+          mkdir -p "${{github.workspace}}/build/emscripten/root_redirect"
+          cp resources/gh-pages-redirect.html "${{github.workspace}}/build/emscripten/root_redirect/index.html"
+
+      - name: Publish root redirect
+        if: ${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          personal_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: gh-pages
+          publish_dir: ${{github.workspace}}/build/emscripten/root_redirect
+          keep_files: true

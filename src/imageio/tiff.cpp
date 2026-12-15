@@ -5,19 +5,28 @@
 //
 
 #include "tiff.h"
-#include "app.h"
 #include "common.h"
 #include "image.h"
+#include "imageio/alpha.h"
+#include "imageio/image_loader.h"
+#include "imageio/streams.h"
+#include "save_options.h"
+
+#include "icc.h"
+#include <cmath>
 
 using namespace std;
 
 struct TIFFSaveOptions
 {
-    float            gain            = 1.f;
-    TransferFunction tf              = TransferFunction::Linear;
-    int              compression     = 1; // 0=None, 1=LZW, 2=ZIP, 3=PackBits
-    int              data_type_index = 0; // 0=8bit, 1=16bit, 2=float
+    TransferFunction tf              = TransferFunction::sRGB; // for 8-bit samples, which linear ones would band
+    TIFFCompression  compression     = TIFFCompression_LZW;
+    TIFFSampleType   data_type_index = TIFFSampleType_UInt8;
+    int              zip_level       = -1;    ///< zlib's compression level for ZIP; -1 is its default
 };
+
+static bool is_float_type(TIFFSampleType data_type)
+{ return data_type == TIFFSampleType_Float32 || data_type == TIFFSampleType_Float16; }
 
 static TIFFSaveOptions s_opts;
 
@@ -32,13 +41,13 @@ vector<ImagePtr> load_tiff_image(istream &is, string_view filename, const ImageL
     throw runtime_error("TIFF support not enabled in this build.");
 }
 
-void save_tiff_image(const Image &img, std::ostream &os, std::string_view filename, float gain, TransferFunction tf,
-                     int compression, int data_type)
+void save_tiff_image(const Image &img, std::ostream &os, std::string_view filename, TransferFunction tf,
+                     TIFFCompression compression, TIFFSampleType data_type, int zip_level)
 {
     throw runtime_error("TIFF support not enabled in this build.");
 }
 
-TIFFSaveOptions *tiff_parameters_gui() { return &s_opts; }
+TIFFSaveOptions *tiff_parameters_gui(SaveContext &) { return &s_opts; }
 
 void save_tiff_image(const Image &img, std::ostream &os, std::string_view filename, const TIFFSaveOptions *params)
 {
@@ -51,7 +60,6 @@ void save_tiff_image(const Image &img, std::ostream &os, std::string_view filena
 #include "endian-utils.h"
 #include "exif.h"
 #include "fonts.h"
-#include "icc.h"
 #include "imgui_ext.h"
 #include "timer.h"
 
@@ -144,41 +152,57 @@ struct TiffInput
     static void unmap(thandle_t, tdata_t, toff_t) {}
 };
 
-// Custom TIFF I/O for writing to ostream
+// Custom TIFF I/O for writing to an ostream. libtiff seeks past the end of the output while laying out a
+// file and expects the gap to be filled, which ostringstream refuses to do, so assemble the file in a
+// memory buffer that grows on such seeks and hand it over once libtiff closes it.
 struct TiffOutput
 {
     ostream     *os;
     vector<char> buffer;
+    size_t       pos = 0;
 
     explicit TiffOutput(ostream *os) : os(os) {}
 
-    static tsize_t read(thandle_t /*handle*/, tdata_t /*data*/, tsize_t /*size*/) { return 0; }
+    static tsize_t read(thandle_t handle, tdata_t data, tsize_t size)
+    {
+        auto tiff      = reinterpret_cast<TiffOutput *>(handle);
+        auto available = tiff->pos < tiff->buffer.size() ? tsize_t(tiff->buffer.size() - tiff->pos) : tsize_t(0);
+        size           = std::min(size, available);
+        if (size <= 0)
+            return 0;
+        memcpy(data, tiff->buffer.data() + tiff->pos, size_t(size));
+        tiff->pos += size_t(size);
+        return size;
+    }
 
     static tsize_t write(thandle_t handle, tdata_t data, tsize_t size)
     {
         auto tiff = reinterpret_cast<TiffOutput *>(handle);
-        tiff->os->write(reinterpret_cast<const char *>(data), size);
-        return tiff->os->good() ? size : 0;
+        if (tiff->pos + size_t(size) > tiff->buffer.size())
+            tiff->buffer.resize(tiff->pos + size_t(size), 0);
+        memcpy(tiff->buffer.data() + tiff->pos, data, size_t(size));
+        tiff->pos += size_t(size);
+        return size;
     }
 
     static toff_t seek(thandle_t handle, toff_t offset, int whence)
     {
         auto tiff = reinterpret_cast<TiffOutput *>(handle);
-        tiff->os->seekp(offset, whence == SEEK_SET ? ios::beg : (whence == SEEK_CUR ? ios::cur : ios::end));
-        return tiff->os->tellp();
+        auto base = whence == SEEK_SET   ? toff_t(0)
+                    : whence == SEEK_CUR ? toff_t(tiff->pos)
+                                         : toff_t(tiff->buffer.size());
+        tiff->pos = size_t(base + offset);
+        return toff_t(tiff->pos);
     }
 
-    static int close(thandle_t) { return 0; }
-
-    static toff_t get_size(thandle_t handle)
+    static int close(thandle_t handle)
     {
         auto tiff = reinterpret_cast<TiffOutput *>(handle);
-        auto pos  = tiff->os->tellp();
-        tiff->os->seekp(0, ios::end);
-        auto size = tiff->os->tellp();
-        tiff->os->seekp(pos);
-        return size;
+        tiff->os->write(tiff->buffer.data(), std::streamsize(tiff->buffer.size()));
+        return tiff->os->good() ? 0 : -1;
     }
+
+    static toff_t get_size(thandle_t handle) { return toff_t(reinterpret_cast<TiffOutput *>(handle)->buffer.size()); }
 };
 
 // Helper to check TIFF signature
@@ -225,8 +249,7 @@ vector<ImagePtr> load_image(TIFF *tif, tdir_t dir, int sub_id, int sub_chain_id,
         throw_if_error(TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &width), "image width");
         throw_if_error(TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &height), "image height");
 
-        if (width == 0 || height == 0)
-            throw runtime_error(fmt::format("Invalid TIFF dimensions: {}x{}", width, height));
+        check_image_dimensions(width, height, "TIFF");
 
         uint16_t samples_per_pixel, bits_per_sample, sample_format, photometric, planar_config, compression_type;
         throw_if_error(TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLESPERPIXEL, &samples_per_pixel), "samples per pixel");
@@ -295,13 +318,40 @@ vector<ImagePtr> load_image(TIFF *tif, tdir_t dir, int sub_id, int sub_chain_id,
 
         int num_channels = samples_per_pixel;
 
-        if ((photometric == PHOTOMETRIC_YCBCR && compression_type != COMPRESSION_JPEG) || is_cmyk || is_lab)
+        // libtiff's RGBA interface converts CMYK by a formula of its own that no profile informs, so a file
+        // carrying one takes the ordinary path and its four ink samples reach ICCProfile intact
+        bool cmyk_via_icc = false;
+        if (is_cmyk)
+        {
+            uint32_t       icc_size = 0;
+            const uint8_t *icc_data = nullptr;
+            if (TIFFGetField(tif, TIFFTAG_ICCPROFILE, &icc_size, &icc_data) && icc_size > 0)
+                cmyk_via_icc = ICCProfile(icc_data, icc_size).is_CMYK();
+        }
+
+        if ((photometric == PHOTOMETRIC_YCBCR && compression_type != COMPRESSION_JPEG) || (is_cmyk && !cmyk_via_icc) ||
+            is_lab)
         {
             const char *color_space = is_cmyk ? "CMYK" : (is_lab ? "Lab" : "YCbCr");
             spdlog::debug("Using RGBA interface for {} image", color_space);
             use_rgba_interface = true;
             // The RGBA interface will give us 8-bit RGBA data
             num_channels = 3; // Will be adjusted if alpha is detected
+        }
+
+        // The widths the manual read path can dequantize: unpack_bits() accumulates an integer sample into
+        // a uint32_t, and convert_to_float() reads a float sample as half, float or double. The RGBA
+        // interface converts any width to 8-bit RGBA itself.
+        if (!use_rgba_interface)
+        {
+            if (sample_format != SAMPLEFORMAT_IEEEFP && (file_bits_per_sample == 0 || file_bits_per_sample > 32))
+                throw invalid_argument{
+                    fmt::format("TIFF: {}-bit integer samples are not supported", file_bits_per_sample)};
+
+            if (sample_format == SAMPLEFORMAT_IEEEFP && bits_per_sample != 16 && bits_per_sample != 32 &&
+                bits_per_sample != 64)
+                throw invalid_argument{
+                    fmt::format("TIFF: {}-bit floating-point samples are not supported", bits_per_sample)};
         }
 
         // Handle palette/indexed color
@@ -330,7 +380,9 @@ vector<ImagePtr> load_image(TIFF *tif, tdir_t dir, int sub_id, int sub_chain_id,
         uint16_t  num_extra_samples   = 0;
         uint16_t *extra_samples_types = nullptr;
 
-        if (TIFFGetField(tif, TIFFTAG_EXTRASAMPLES, &num_extra_samples, &extra_samples_types))
+        const bool has_extra_samples =
+            TIFFGetField(tif, TIFFTAG_EXTRASAMPLES, &num_extra_samples, &extra_samples_types) != 0;
+        if (has_extra_samples)
         {
             // Look for alpha channel in extra samples
             for (uint16_t i = 0; i < num_extra_samples; ++i)
@@ -352,19 +404,25 @@ vector<ImagePtr> load_image(TIFF *tif, tdir_t dir, int sub_id, int sub_chain_id,
             }
         }
 
-        // If no EXTRASAMPLES tag, infer alpha presence from channel count
-        if (!has_alpha && num_channels == 4)
+        // only guess when the file said nothing; an EXTRASAMPLES tag naming EXTRASAMPLE_UNSPECIFIED is the
+        // file saying the extra sample is arbitrary data
+        bool assumed = false;
+        if (!has_alpha && !has_extra_samples && num_channels == 4 && photometric != PHOTOMETRIC_SEPARATED)
         {
             has_alpha = true;
-            // Default to straight alpha if not specified
+            // straight is the likelier reading for an unlabeled RGBA TIFF, but it is a guess
             is_premultiplied = false;
+            assumed          = true;
             spdlog::debug("Inferred alpha channel from channel count (assuming straight alpha)");
         }
 
         auto image = make_shared<Image>(int2{(int)width, (int)height}, num_channels);
-        // Track what type of alpha the file contained (not what we convert it to internally)
-        image->alpha_type =
-            has_alpha ? (is_premultiplied ? AlphaType_PremultipliedLinear : AlphaType_Straight) : AlphaType_None;
+        // TIFF associated alpha is multiplied into the encoded samples (Photoshop, OIIO, ImageMagick and
+        // vips all do this)
+        image->set_transparency(
+            has_alpha ? (is_premultiplied ? TransparencyType_PremultipliedNonLinear : TransparencyType_Straight)
+                      : TransparencyType_None,
+            transparency_override_of(opts), assumed);
         image->metadata["loader"] = "libtiff";
         image->partname           = partname;
 
@@ -380,6 +438,11 @@ vector<ImagePtr> load_image(TIFF *tif, tdir_t dir, int sub_id, int sub_chain_id,
                 fmt::format("{}-bit unsigned int ({} bpc)", bits_per_sample * samples_per_pixel, bits_per_sample);
 
         image->metadata["pixel format"] = format_str;
+        // file_bits_per_sample is the depth before the rounding above; the RGBA interface always hands
+        // back 8-bit samples
+        image->set_bits_per_sample(sample_format == SAMPLEFORMAT_IEEEFP ? 0
+                                   : use_rgba_interface                 ? 8
+                                                                        : file_bits_per_sample);
 
         if (use_rgba_interface)
         {
@@ -502,35 +565,54 @@ vector<ImagePtr> load_image(TIFF *tif, tdir_t dir, int sub_id, int sub_chain_id,
         }
         else
         {
-            // Pre-compute bias and inverse divisor for integer formats based on file bit depth
-            const float int_inv_divisor = 1.0f / (float)((1ull << file_bits_per_sample) - 1);
-            const float int_bias =
-                sample_format == SAMPLEFORMAT_INT ? (float)(1ull << (file_bits_per_sample - 1)) : 0.0f;
+            // Bias and inverse divisor for integer formats, from the file's bit depth
+            float int_inv_divisor = 1.0f;
+            float int_bias        = 0.0f;
+            if (sample_format != SAMPLEFORMAT_IEEEFP)
+            {
+                int_inv_divisor = 1.0f / (float)((1ull << file_bits_per_sample) - 1);
+                int_bias        = sample_format == SAMPLEFORMAT_INT ? (float)(1ull << (file_bits_per_sample - 1)) : 0.f;
+            }
+
+            // TIFF has no video-range field, but a profile carrying CICP code points (ICC.1:2022) states
+            // it. Narrow range puts black at 16 and white at 235, scaled by the sample depth: the same
+            // normalization with a different divisor and offset, unclamped so excursions survive.
+            if (sample_format == SAMPLEFORMAT_UINT && file_bits_per_sample >= 8 && file_bits_per_sample <= 16)
+                if (auto codes = icc_cicp_tag(image->icc_data.data(), image->icc_data.size());
+                    codes.valid() && !codes.fr())
+                {
+                    const float scale = (float)(1ull << (file_bits_per_sample - 8));
+                    int_inv_divisor   = 1.f / (219.f * scale);
+                    int_bias          = -16.f * scale;
+                    spdlog::info("ICC cicp tag declares narrow video range; dequantizing 16..235 accordingly.");
+                }
 
             // Helper function to unpack bits (handles both byte-aligned and bit-packed data)
             auto unpack_bits =
                 [&](const uint8_t *input, size_t input_size, int bitwidth, vector<uint32_t> &output, bool handle_sign)
             {
-                // If the bitwidth is byte aligned (multiple of 8), data is already in machine endianness
+                // 1u << 32 is undefined, and a sample as wide as the accumulator needs every bit anyway
+                const uint32_t value_mask = bitwidth >= 32 ? ~0u : ((1u << bitwidth) - 1);
+                const uint32_t sign_bit   = 1u << (bitwidth - 1);
+
+                // a byte-aligned sample arrives in host order: libtiff byte-swaps 8-, 16-, 24- and 32-bit
+                // samples on the way out (tif_dir.c installs _TIFFSwab*BitData when the file's byte order
+                // differs from ours)
                 if (bitwidth % 8 == 0)
                 {
-                    const uint32_t bytes_per_sample = bitwidth / 8;
-                    for (size_t i = 0; i < output.size(); ++i)
+                    const size_t bytes_per_sample = bitwidth / 8;
+                    const size_t count            = std::min(output.size(), input_size / bytes_per_sample);
+                    for (size_t i = 0; i < count; ++i)
                     {
-                        output[i] = 0;
-                        for (uint32_t j = 0; j < bytes_per_sample; ++j)
-                        {
-                            if (is_little_endian())
-                                output[i] |= (uint32_t)input[i * bytes_per_sample + j] << (8 * j);
-                            else
-                                output[i] |= (uint32_t)input[i * bytes_per_sample + j]
-                                             << ((sizeof(uint32_t) * 8 - 8) - 8 * j);
-                        }
+                        output[i] =
+                            read_partial_as<uint32_t>(input + i * bytes_per_sample, bytes_per_sample, host_endian());
 
                         // If signbit is set, set all bits to the left to 1
-                        if (handle_sign && (output[i] & (1u << (bitwidth - 1))))
-                            output[i] |= ~((1u << bitwidth) - 1);
+                        if (handle_sign && (output[i] & sign_bit))
+                            output[i] |= ~value_mask;
                     }
+                    // zero the tail so a row that ran short leaves no stale samples
+                    for (size_t i = count; i < output.size(); ++i) output[i] = 0;
                     return;
                 }
 
@@ -547,11 +629,11 @@ vector<ImagePtr> load_image(TIFF *tif, tdir_t dir, int sub_id, int sub_chain_id,
                     while (bits_available >= bitwidth && i < output.size())
                     {
                         bits_available -= bitwidth;
-                        output[i] = (current_bits >> bits_available) & ((1u << bitwidth) - 1);
+                        output[i] = (uint32_t)(current_bits >> bits_available) & value_mask;
 
                         // If signbit is set, set all bits to the left to 1
-                        if (handle_sign && (output[i] & (1u << (bitwidth - 1))))
-                            output[i] |= ~((1u << bitwidth) - 1);
+                        if (handle_sign && (output[i] & sign_bit))
+                            output[i] |= ~value_mask;
 
                         ++i;
                     }
@@ -563,9 +645,12 @@ vector<ImagePtr> load_image(TIFF *tif, tdir_t dir, int sub_id, int sub_chain_id,
             {
                 if (unpacked)
                 {
-                    // Handle integer data (already unpacked - both byte-aligned and bit-packed)
-                    // Works for both UINT (bias=0) and INT (bias=2^(n-1))
-                    return ((float)unpacked[buffer_idx] + int_bias) * int_inv_divisor;
+                    // integer data, already unpacked; works for both UINT (bias=0) and INT (bias=2^(n-1)).
+                    // unpack_bits sign-extends a signed sample across the 32-bit accumulator, so read it
+                    // back as signed for the bias to land it in [0,1].
+                    const float value = sample_format == SAMPLEFORMAT_INT ? (float)(int32_t)unpacked[buffer_idx]
+                                                                          : (float)unpacked[buffer_idx];
+                    return (value + int_bias) * int_inv_divisor;
                 }
                 else // SAMPLEFORMAT_IEEEFP
                 {
@@ -805,6 +890,13 @@ vector<ImagePtr> load_image(TIFF *tif, tdir_t dir, int sub_id, int sub_chain_id,
         string         profile_desc;
         Chromaticities chr;
 
+        // inverting the transfer function does not commute with multiplication by alpha; see alpha.h
+        unpremultiply_before_transfer(float_pixels.data(), size, image->transparency);
+
+        // a priority that could not be applied has to fall through, or the samples keep the encoding the
+        // file stored them in
+        bool linearized = opts.override_profile;
+
         if (opts.override_profile)
         {
             // Priority 1: User override (highest priority) - use gamut_override and tf_override
@@ -821,28 +913,36 @@ vector<ImagePtr> load_image(TIFF *tif, tdir_t dir, int sub_id, int sub_chain_id,
         {
             // Priority 2: ICC profile
             if (ICCProfile(image->icc_data)
-                    .linearize_pixels(float_pixels.data(), size, opts.keep_primaries, &profile_desc, &chr))
+                    .linearize_pixels(float_pixels.data(), size, opts.keep_primaries, &profile_desc, &chr,
+                                      /* cmyk_is_inverted */ false))
             {
                 spdlog::info("Linearizing colors using ICC profile.");
                 image->chromaticities = chr;
+                linearized            = true;
             }
+            else
+                spdlog::warn("Could not linearize through the embedded ICC profile; reading what the file's "
+                             "own tags say instead.");
         }
-        else
+
+        if (!linearized)
         {
-            // Priority 3: TRANSFERFUNCTION tag + chromaticities
-            if (has_transfer_function && tf_r && tf_g && tf_b)
+            // Priority 3: TRANSFERFUNCTION tag + chromaticities. The curve is a table of 2^BitsPerSample
+            // entries, which only a palette or integer image small enough to index is meant to carry.
+            if (has_transfer_function && tf_r && tf_g && tf_b && file_bits_per_sample <= 16)
             {
                 spdlog::debug("Applying TRANSFERFUNCTION tag for linearization");
-                // Apply the transfer function LUT to linearize the pixels
-                int block_size = std::max(1, 1024 * 1024 / num_channels);
+                // TIFF sizes each curve at 2^BitsPerSample entries, using the file's own depth, which need
+                // not be the depth the pixels were widened to; index across that table, not the 16-bit range
+                const uint32_t lut_max    = (1u << file_bits_per_sample) - 1u;
+                int            block_size = std::max(1, 1024 * 1024 / num_channels);
                 parallel_for(blocked_range<int>(0, (int)(width * height), block_size),
-                             [&float_pixels, num_channels, tf_r, tf_g, tf_b](int begin, int end, int, int)
+                             [&float_pixels, num_channels, tf_r, tf_g, tf_b, lut_max](int begin, int end, int, int)
                              {
                                  for (int i = begin * num_channels; i < end * num_channels; ++i)
                                  {
-                                     // Map float value (0-1) to 16-bit index, look up in LUT, convert back to float
-                                     uint16_t index =
-                                         (uint16_t)(std::min(std::max(float_pixels[i], 0.0f), 1.0f) * 65535.0f);
+                                     uint32_t index = (uint32_t)std::lround(
+                                         std::min(std::max(float_pixels[i], 0.0f), 1.0f) * float(lut_max));
                                      // Determine which transfer function to use based on channel
                                      int       c  = i % num_channels;
                                      uint16_t *tf = (c == 0) ? tf_r : ((c == 1 && tf_g) ? tf_g : (tf_b ? tf_b : tf_r));
@@ -881,7 +981,7 @@ vector<ImagePtr> load_image(TIFF *tif, tdir_t dir, int sub_id, int sub_chain_id,
                 // else if (photometric == PHOTOMETRIC_MINISBLACK || photometric == PHOTOMETRIC_MINISWHITE)
                 //     tf = TransferFunction::Linear; // TIFF spec: grayscale is typically linear
                 else
-                    tf = TransferFunction::Gamma; // RGB and palette default to gamma 2.2
+                    tf = TransferFunction::sRGB; // as other readers take an untagged integer TIFF
 
                 Chromaticities file_chr;
                 if (photometric == PHOTOMETRIC_LOGLUV || photometric == PHOTOMETRIC_LOGL)
@@ -903,29 +1003,11 @@ vector<ImagePtr> load_image(TIFF *tif, tdir_t dir, int sub_id, int sub_chain_id,
             }
         }
 
+        repremultiply_after_transfer(float_pixels.data(), size, image->transparency);
+
         image->metadata["color profile"] = profile_desc;
 
-        // Convert straight alpha to premultiplied if needed (HDRView uses premultiplied alpha pipeline)
-        // Note: image->alpha_type tracks what the file contained, not our internal representation
-        if (has_alpha && !is_premultiplied && num_channels == 4)
-        {
-            spdlog::debug("Converting straight alpha to premultiplied");
-            int block_size = std::max(1, 1024 * 1024);
-            parallel_for(blocked_range<int>(0, (int)(width * height), block_size),
-                         [&float_pixels](int begin, int end, int, int)
-                         {
-                             for (int i = begin; i < end; ++i)
-                             {
-                                 size_t pixel_idx = i * 4;
-                                 float  alpha     = float_pixels[pixel_idx + 3];
-
-                                 // Premultiply RGB channels by alpha
-                                 float_pixels[pixel_idx + 0] *= alpha;
-                                 float_pixels[pixel_idx + 1] *= alpha;
-                                 float_pixels[pixel_idx + 2] *= alpha;
-                             }
-                         });
-        }
+        // Image::finalize() premultiplies straight alpha, keyed off the transparency set above
 
         // Copy processed pixels to image channels
         for (int c = 0; c < num_channels; ++c)
@@ -947,9 +1029,10 @@ vector<ImagePtr> load_image(TIFF *tif, tdir_t dir, int sub_id, int sub_chain_id,
 }
 
 /// Extract EXIF data from TIFF file as a blob suitable for libexif parsing.
-/// Returns a vector with "Exif\0\0" header followed by minimal TIFF structure.
-/// Returns empty vector if extraction fails or is not possible.
-vector<uint8_t> extract_tiff_exif_blob(const vector<uint8_t> &data, bool reverse_endian)
+/**
+    An "Exif\0\0" header followed by a minimal TIFF structure, or empty if extraction is not possible.
+*/
+vector<uint8_t> extract_tiff_exif_blob(const StreamBytes &data, bool reverse_endian)
 {
     if (data.size() < 8)
         return {};
@@ -959,7 +1042,7 @@ vector<uint8_t> extract_tiff_exif_blob(const vector<uint8_t> &data, bool reverse
         // Determine TIFF endianness
         Endian   tiff_endian      = reverse_endian ? (is_little_endian() ? Endian::Big : Endian::Little)
                                                    : (is_little_endian() ? Endian::Little : Endian::Big);
-        uint32_t first_ifd_offset = read_as<uint32_t>(&data[4], tiff_endian);
+        uint32_t first_ifd_offset = read_as<uint32_t>(data.data() + 4, tiff_endian);
 
         spdlog::debug("First IFD offset: {} (0x{:08X})", first_ifd_offset, first_ifd_offset);
 
@@ -1140,21 +1223,11 @@ vector<ImagePtr> load_tiff_image(istream &is, string_view filename, const ImageL
     TIFFSetErrorHandler(error_handler);
     TIFFSetWarningHandler(warning_handler);
 
-    // Read entire file into memory
-    is.clear();
-    is.seekg(0, ios::end);
-    size_t file_size = static_cast<size_t>(is.tellg());
-    is.seekg(0, ios::beg);
-
-    if (file_size == 0)
+    const StreamBytes data{is};
+    if (data.size() == 0)
         throw runtime_error("Empty TIFF file.");
 
-    vector<uint8_t> data(file_size);
-    is.read(reinterpret_cast<char *>(data.data()), file_size);
-    if (static_cast<size_t>(is.gcount()) != file_size)
-        throw runtime_error("Failed to read TIFF file completely.");
-
-    TiffInput tiff_data(data.data(), file_size);
+    TiffInput tiff_data(data.data(), data.size());
     TIFF     *tif = TIFFClientOpen(string(filename).c_str(), "rMc", reinterpret_cast<thandle_t>(&tiff_data),
                                    TiffInput::read, TiffInput::write, TiffInput::seek, TiffInput::close,
                                    TiffInput::get_size, TiffInput::map, TiffInput::unmap);
@@ -1254,6 +1327,13 @@ void save_tiff_image(const Image &img, std::ostream &os, std::string_view filena
     ScopedMDC mdc{"IO", "TIFF"};
     Timer     timer;
 
+    // A TIFF names its transfer function and primaries only through an ICC profile; without one a reader takes
+    // integer samples for sRGB and float ones for linear, over BT.709's primaries
+    const bool             is_float   = is_float_type(opts->data_type_index);
+    const auto             default_tf = is_float ? TransferFunction::Linear : TransferFunction::sRGB;
+    const TransferFunction tf =
+        tiff_offers_tf(opts->tf, opts->data_type_index) ? opts->tf : labeled_tf(opts->tf, default_tf, "TIFF");
+
     // Set custom error/warning handlers
     TIFFSetErrorHandler(error_handler);
     TIFFSetWarningHandler(warning_handler);
@@ -1278,45 +1358,92 @@ void save_tiff_image(const Image &img, std::ostream &os, std::string_view filena
     TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, n);
     TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
 
+    // EXTRASAMPLE_ASSOCALPHA describes color multiplied into the encoded samples, so as_interleaved() must
+    // divide alpha out before the transfer function and multiply it back after; see alpha.h
+    if (n == 2 || n == 4)
+    {
+        uint16_t extra_samples[] = {EXTRASAMPLE_ASSOCALPHA};
+        TIFFSetField(tif, TIFFTAG_EXTRASAMPLES, uint16_t(1), extra_samples);
+    }
+
     // Set photometric interpretation
     if (n == 1)
         TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
     else
         TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
 
+    // as_interleaved() below keeps the image's own primaries, so the file has to name them or it reads
+    // back as sRGB; these are the two tags the loader reads them from
+    if (img.chromaticities && n >= 3)
+    {
+        const float white[2]     = {img.chromaticities->white.x, img.chromaticities->white.y};
+        const float primaries[6] = {img.chromaticities->red.x,   img.chromaticities->red.y,
+                                    img.chromaticities->green.x, img.chromaticities->green.y,
+                                    img.chromaticities->blue.x,  img.chromaticities->blue.y};
+        TIFFSetField(tif, TIFFTAG_WHITEPOINT, white);
+        TIFFSetField(tif, TIFFTAG_PRIMARYCHROMATICITIES, primaries);
+    }
+
+    // an ICC profile for any transfer function or primaries but the defaults: most readers, macOS's among them,
+    // take it over the tags above, and it alone names a transfer function
+    const bool wide = img.chromaticities && named_color_gamut(*img.chromaticities) != ColorGamut_sRGB_BT709;
+    if (tf.type != default_tf || wide)
+    {
+        const auto chr = img.chromaticities.value_or(Chromaticities{});
+        const auto icc = (n <= 2 ? ICCProfile::Gray(chr.white, tf) : ICCProfile::RGB(chr, tf)).bytes();
+        if (!icc.empty())
+            TIFFSetField(tif, TIFFTAG_ICCPROFILE, (uint32_t)icc.size(), icc.data());
+    }
+
     // Set compression
     uint16_t compression = COMPRESSION_NONE;
     switch (opts->compression)
     {
-    case 0: compression = COMPRESSION_NONE; break;
-    case 1: compression = COMPRESSION_LZW; break;
-    case 2: compression = COMPRESSION_DEFLATE; break;
-    case 3: compression = COMPRESSION_PACKBITS; break;
+    case TIFFCompression_None: compression = COMPRESSION_NONE; break;
+    case TIFFCompression_LZW: compression = COMPRESSION_LZW; break;
+    // Deflate under the identifier Adobe registered, rather than the legacy one libtiff warns of on every write
+    case TIFFCompression_ZIP: compression = COMPRESSION_ADOBE_DEFLATE; break;
+    case TIFFCompression_PackBits: compression = COMPRESSION_PACKBITS; break;
     }
     TIFFSetField(tif, TIFFTAG_COMPRESSION, compression);
+    if (compression == COMPRESSION_ADOBE_DEFLATE)
+        TIFFSetField(tif, TIFFTAG_ZIPQUALITY, opts->zip_level);
+    // Differencing float samples first takes about a third off a photograph's LZW and a quarter off its ZIP; libtiff
+    // applies the floating-point predictor to float samples only, and those two compressions alone take one
+    if (is_float && (compression == COMPRESSION_LZW || compression == COMPRESSION_ADOBE_DEFLATE))
+        TIFFSetField(tif, TIFFTAG_PREDICTOR, PREDICTOR_FLOATINGPOINT);
 
     // Set data type and write pixels
-    if (opts->data_type_index == 2) // Float
+    if (is_float)
     {
-        TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 32);
+        const bool half_float = opts->data_type_index == TIFFSampleType_Float16;
+        TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, half_float ? 16 : 32);
         TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_IEEEFP);
 
         int  w_out, h_out, n_out;
-        auto pixels = img.as_interleaved<float>(&w_out, &h_out, &n_out, opts->gain, opts->tf, false, false, false);
+        auto pixels = img.as_interleaved<float>(&w_out, &h_out, &n_out, tf, false, true, false, true);
 
+        vector<half> row(half_float ? size_t(w) * n : 0);
         for (int y = 0; y < h; ++y)
         {
-            if (TIFFWriteScanline(tif, pixels.get() + y * w * n, y, 0) < 0)
+            float *line = pixels.get() + size_t(y) * w * n;
+            void  *data = line;
+            if (half_float)
+            {
+                for (size_t i = 0; i < row.size(); ++i) row[i] = half(line[i]);
+                data = row.data();
+            }
+            if (TIFFWriteScanline(tif, data, y, 0) < 0)
                 throw runtime_error("Failed to write TIFF scanline.");
         }
     }
-    else if (opts->data_type_index == 1) // 16-bit
+    else if (opts->data_type_index == TIFFSampleType_UInt16)
     {
         TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 16);
         TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_UINT);
 
         int  w_out, h_out, n_out;
-        auto pixels = img.as_interleaved<uint16_t>(&w_out, &h_out, &n_out, opts->gain, opts->tf, true, false, false);
+        auto pixels = img.as_interleaved<uint16_t>(&w_out, &h_out, &n_out, tf, true, true, false, true);
 
         for (int y = 0; y < h; ++y)
         {
@@ -1330,7 +1457,7 @@ void save_tiff_image(const Image &img, std::ostream &os, std::string_view filena
         TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_UINT);
 
         int  w_out, h_out, n_out;
-        auto pixels = img.as_interleaved<uint8_t>(&w_out, &h_out, &n_out, opts->gain, opts->tf, true, false, false);
+        auto pixels = img.as_interleaved<uint8_t>(&w_out, &h_out, &n_out, tf, true, true, false, true);
 
         for (int y = 0; y < h; ++y)
         {
@@ -1347,72 +1474,27 @@ void save_tiff_image(const Image &img, std::ostream &os, std::string_view filena
         TIFFSetField(tif, TIFFTAG_IMAGEDESCRIPTION, desc.c_str());
     }
 
-    spdlog::debug("Saved TIFF image ({}x{}, {} channels, {}-bit) in {:.2f}ms", w, h, n,
-                  opts->data_type_index == 2 ? 32 : (opts->data_type_index == 1 ? 16 : 8), timer.elapsed());
+    spdlog::debug(
+        "Saved TIFF image ({}x{}, {} channels, {}-bit) in {:.2f}ms", w, h, n,
+        opts->data_type_index == TIFFSampleType_Float32 ? 32 : (opts->data_type_index == TIFFSampleType_UInt8 ? 8 : 16),
+        timer.elapsed());
 }
 
-void save_tiff_image(const Image &img, ostream &os, string_view filename, float gain, TransferFunction tf,
-                     int compression, int data_type)
+void save_tiff_image(const Image &img, ostream &os, string_view filename, TransferFunction tf,
+                     TIFFCompression compression, TIFFSampleType data_type, int zip_level)
 {
     TIFFSaveOptions opts;
-    opts.gain            = gain;
     opts.tf              = tf;
     opts.compression     = compression;
     opts.data_type_index = data_type;
+    opts.zip_level       = zip_level;
     save_tiff_image(img, os, filename, &opts);
 }
 
-TIFFSaveOptions *tiff_parameters_gui()
+TIFFSaveOptions *tiff_parameters_gui(SaveContext &ctx)
 {
-    if (ImGui::PE::Begin("TIFF Save Options", ImGuiTableFlags_Resizable | ImGuiTableFlags_NoBordersInBodyUntilResize))
+    if (begin_options_table(ctx))
     {
-        ImGui::TableSetupColumn("one", ImGuiTableColumnFlags_None);
-        ImGui::TableSetupColumn("two", ImGuiTableColumnFlags_WidthStretch);
-
-        ImGui::PE::Entry(
-            "Gain",
-            [&]
-            {
-                ImGui::BeginGroup();
-                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::IconButtonSize().x -
-                                        ImGui::GetStyle().ItemInnerSpacing.x);
-                auto changed =
-                    ImGui::SliderFloat("##Gain", &s_opts.gain, 0.001f, 100.f, "%.3f", ImGuiSliderFlags_Logarithmic);
-                ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
-                if (ImGui::IconButton(ICON_MY_EXPOSURE))
-                    s_opts.gain = exp2f(hdrview()->exposure());
-                ImGui::Tooltip("Set gain from the current viewport exposure value.");
-                ImGui::EndGroup();
-                return changed;
-            },
-            "Multiply the pixels by this value before saving.");
-
-        ImGui::PE::Entry(
-            "Transfer function",
-            [&]
-            {
-                if (ImGui::BeginCombo("##Transfer function", transfer_function_name(s_opts.tf).c_str()))
-                {
-                    for (int i = TransferFunction::Linear; i <= TransferFunction::DCI_P3; ++i)
-                    {
-                        bool is_selected = (s_opts.tf.type == (TransferFunction::Type_)i);
-                        if (ImGui::Selectable(
-                                transfer_function_name({(TransferFunction::Type_)i, s_opts.tf.gamma}).c_str(),
-                                is_selected))
-                            s_opts.tf.type = (TransferFunction::Type_)i;
-                        if (is_selected)
-                            ImGui::SetItemDefaultFocus();
-                    }
-                    ImGui::EndCombo();
-                }
-                return true;
-            },
-            "Apply this transfer function to RGB channels when encoding.");
-
-        if (s_opts.tf.type == TransferFunction::Gamma)
-            ImGui::PE::SliderFloat("Gamma", &s_opts.tf.gamma, 0.1f, 5.f, "%.3f", 0,
-                                   "When using a gamma transfer function, this is the gamma value to use.");
-
         ImGui::PE::Entry(
             "Compression",
             [&]
@@ -1427,19 +1509,73 @@ TIFFSaveOptions *tiff_parameters_gui()
             "Data type",
             [&]
             {
-                const char *data_type_items[] = {"8-bit", "16-bit", "32-bit float"};
+                const char *data_type_items[] = {"8-bit", "16-bit", "32-bit float", "16-bit float"};
                 return ImGui::Combo("##DataType", &s_opts.data_type_index, data_type_items,
                                     IM_ARRAYSIZE(data_type_items));
             },
             "Bit depth for pixel values.");
 
+        // the chosen transfer function falls back on the default when the data type does not offer it; only
+        // integer samples offer a choice, and only where this build can write an ICC profile to record it
+        const bool is_float = is_float_type(s_opts.data_type_index);
+        if (!tiff_offers_tf(s_opts.tf, s_opts.data_type_index))
+            s_opts.tf = is_float ? TransferFunction::Linear : TransferFunction::sRGB;
+        if (!is_float && ICCProfile::can_describe(TransferFunction::Linear))
+            ImGui::PE::Entry(
+                "Transfer function",
+                [&]
+                {
+                    bool changed = false;
+                    if (ImGui::BeginCombo("##Transfer function", transfer_function_name(s_opts.tf).c_str()))
+                    {
+                        for (int i = TransferFunction::Linear; i < TransferFunction::Count; ++i)
+                        {
+                            const TransferFunction tf{(TransferFunction::Type_)i, s_opts.tf.gamma};
+                            if (!tiff_offers_tf(tf, s_opts.data_type_index))
+                                continue;
+                            const bool selected = s_opts.tf.type == tf.type;
+                            if (ImGui::Selectable(transfer_function_name(tf).c_str(), selected))
+                                s_opts.tf = tf, changed = true;
+                            if (selected)
+                                ImGui::SetItemDefaultFocus();
+                        }
+                        ImGui::EndCombo();
+                    }
+                    return changed;
+                },
+                "Encode the pixel values using this transfer function, which an ICC profile records.");
+        if (!is_float && s_opts.tf.type == TransferFunction::Gamma)
+            ImGui::PE::SliderFloat("Gamma", &s_opts.tf.gamma, 0.1f, 5.f, "%.3f", 0,
+                                   "When using a gamma transfer function, this is the gamma value to use.");
+
+        if (reset_entry())
+            s_opts = TIFFSaveOptions{};
+
         ImGui::PE::End();
     }
 
-    if (ImGui::Button("Reset options to defaults"))
-        s_opts = TIFFSaveOptions{};
+    caveat_entry(tiff_caveat(s_opts.tf, ctx.wide_gamut));
 
+    ctx.hdr               = is_hdr_encoding(s_opts.tf, is_float_type(s_opts.data_type_index));
+    ctx.records_primaries = ICCProfile::can_label(s_opts.tf); //< in an ICC profile
     return &s_opts;
 }
 
 #endif
+
+bool tiff_offers_tf(TransferFunction tf, TIFFSampleType data_type_index)
+{
+    // float samples are linear; integer ones are sRGB, or any transfer function an ICC profile names
+    if (is_float_type(data_type_index))
+        return tf.type == TransferFunction::Linear;
+    return tf.type == TransferFunction::sRGB || ICCProfile::can_label(tf);
+}
+
+// macOS 27's ImageIO measured by test_export_roundtrip.cpp
+Caveat tiff_caveat(TransferFunction tf, bool wide_gamut)
+{
+    // an ICC profile names the primaries to macOS, which ignores TIFF's own tags for them
+    if (wide_gamut && !ICCProfile::can_label(tf))
+        return {Misreader_macOS, "macOS 27 apps ignore TIFF's primaries tags, and read a wide-gamut TIFF as sRGB's."};
+    return {};
+}
