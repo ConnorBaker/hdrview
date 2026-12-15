@@ -1,5 +1,7 @@
 #include "app.h"
+#include "edit/tools.h"
 
+#include "clipboard/clipboard.h"
 #include "colorspace.h"
 #include "fonts.h"
 #include "image.h"
@@ -11,15 +13,159 @@
 
 #include "platform_utils.h"
 
+#ifdef HDRVIEW_ENABLE_GUI_TEST_ENGINE
+#include "imgui_test_engine/imgui_te_context.h"
+#include "imgui_test_engine/imgui_te_engine.h"
+#include <cstdio>
+#include <cstdlib>
+#if defined(HELLOIMGUI_HAS_OPENGL)
+#include <hello_imgui/hello_imgui_include_opengl.h>
+#include <hello_imgui/internal/backend_impls/opengl_setup_helper/opengl_screenshot.h>
+#endif
+#endif
+
 using namespace std;
 using namespace HelloImGui;
 
-void HDRViewApp::run()
+void HDRViewApp::run(bool reset_settings)
 {
+    m_params.iniClearPreviousSettings = reset_settings;
+#if defined(__EMSCRIPTEN__)
+    // a web page neither keeps its files nor exits, when a native build saves its settings
+    if (const auto ini = IniSettingsLocation(m_params))
+        keep_settings_in_browser(*ini, [this] { save_user_settings(); });
+#endif
     ImPlot::CreateContext();
     Run(m_params);
     ImPlot::DestroyContext();
 }
+
+#ifdef HDRVIEW_ENABLE_GUI_TEST_ENGINE
+
+#if defined(HELLOIMGUI_HAS_OPENGL)
+/// Screen capture that reads the colorpass's offscreen target instead of the window's framebuffer.
+/**
+    Hello ImGui's default capture reads the window, which is display-referred: whenever the colorpass runs,
+    that holds whatever transfer function the display asked for (linear light, PQ, ...), and a PNG of linear
+    light is read back as sRGB and comes out markedly too dark.
+
+    The pass's own target holds HDRView's extended sRGB, already sRGB-encoded with 1.0 at SDR white (see the
+    tail of assets/shaders/image-shader.sglsl). Reading it as fixed-point clamps to [0, 1] and quantizes,
+    which is the SDR rendition a screenshot wants, while the app goes on rendering in HDR.
+
+    Everything else -- the y-flip, the framebuffer scale -- is Hello ImGui's.
+*/
+static bool capture_colorpass_framebuffer(ImGuiID viewport_id, int x, int y, int w, int h, unsigned int *pixels,
+                                          void *user_data)
+{
+    // Null whenever the frame went straight to the window, in which case its framebuffer is already the
+    // sRGB one to read.
+    const RenderPass *pass = ((const HDRViewApp *)user_data)->capture_source();
+    const uint32_t    fbo  = pass ? pass->framebuffer_handle() : 0;
+
+    GLint previous = 0;
+    if (fbo)
+    {
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    }
+
+    const bool ok = HelloImGui::ImGuiApp_ImplGL_CaptureFramebuffer(viewport_id, x, y, w, h, pixels, nullptr);
+
+    if (fbo)
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)previous);
+
+    return ok;
+}
+#endif
+
+void HDRViewApp::enable_gui_test_engine(void (*register_tests)(ImGuiTestEngine *))
+{
+    // The test binary drives a real HDRViewApp, which would otherwise read and rewrite the settings file the
+    // installed HDRView uses. iniDisable makes IniSettingsLocation() return nothing, which both the ImGui
+    // layout and HelloImGui's LoadUserPref/SaveUserPref treat as "don't", so tests start from the built-in
+    // defaults every run.
+    m_params.iniDisable = true;
+    // Likewise the tests copy into a clipboard of their own, so they never replace what the user copied.
+    use_private_clipboard();
+
+    // The suite is a long sequence of "yield until this becomes true", so what it costs is frames, and both
+    // idling and vsync make a frame wait: idling throttles the rate whenever nothing is animating, which
+    // during a test run is nearly always, and vsync blocks every remaining frame until the monitor is ready.
+    // rememberEnableIdling is off so a run cannot inherit the user's own setting.
+    m_params.fpsIdling.enableIdling         = false;
+    m_params.fpsIdling.rememberEnableIdling = false;
+    m_params.fpsIdling.vsyncToMonitor       = false;
+
+    // A screenshot run wants a window of a stated size: the pictures sit next to each other in the README,
+    // and a layout that reflows with the window would make every one a different composition.
+    if (const char *size = getenv("HDRVIEW_SCREENSHOT_SIZE"))
+    {
+        int w = 0, h = 0;
+        if (sscanf(size, "%dx%d", &w, &h) == 2 && w > 0 && h > 0)
+            m_params.appWindowParams.windowGeometry.size = {w, h};
+        else
+            spdlog::warn("Ignoring HDRVIEW_SCREENSHOT_SIZE='{}'; expected e.g. '1400x880'.", size);
+    }
+
+    // The size above is in 96-PPI units, which this factor turns into pixels, scaling fonts and widget
+    // paddings with them: a factor of 2 gives a 2x-density picture, not the same interface stretched.
+    if (const char *scale = getenv("HDRVIEW_SCREENSHOT_SCALE"))
+    {
+        const float f = strtof(scale, nullptr);
+        if (f > 0.f)
+            m_params.dpiAwareParams.dpiWindowSizeFactor = f;
+        else
+            spdlog::warn("Ignoring HDRVIEW_SCREENSHOT_SCALE='{}'; expected a positive number.", scale);
+    }
+
+    m_params.useImGuiTestEngine = true;
+    m_params.callbacks.RegisterTests =
+        [
+#if defined(HELLOIMGUI_HAS_OPENGL)
+            this, // the screen-capture override below is the only thing that needs the app pointer
+#endif
+            register_tests]()
+    {
+        ImGuiTestEngine   *engine = GetImGuiTestEngine();
+        ImGuiTestEngineIO &io     = ImGuiTestEngine_GetIO(engine);
+#if defined(HELLOIMGUI_HAS_OPENGL)
+        // Hello ImGui's Setup() has already pointed this at the window's framebuffer; redirect it to the
+        // buffer that still holds sRGB. This callback runs after that Setup(), so the override sticks.
+        io.ScreenCaptureFunc     = capture_colorpass_framebuffer;
+        io.ScreenCaptureUserData = this;
+#endif
+        // Defaults to off, since it's meant for the interactive Test Engine UI; the terminal is this
+        // binary's only way to report why a test failed under CI.
+        io.ConfigLogToTTY            = true;
+        io.ConfigVerboseLevelOnError = ImGuiTestVerboseLevel_Debug;
+        // Hello ImGui's own test-engine Setup() (called before this callback runs) hardcodes ConfigRunSpeed
+        // = Normal ("slowest mode in this demo"), which animates every simulated mouse move over many real
+        // frames (see MouseMoveToPos() in imgui_te_context.cpp); Fast teleports it in 2 frames.
+        io.ConfigRunSpeed = ImGuiTestRunSpeed_Fast;
+        register_tests(engine);
+        // HDRVIEW_GUI_TEST_FILTER picks tests by the engine's filter syntax: comma-separated substrings of a test's
+        // name or category, '^' anchoring one to the start and '-' excluding; unset, every test runs
+        const char *filter = getenv("HDRVIEW_GUI_TEST_FILTER");
+        ImGuiTestEngine_QueueTests(engine, ImGuiTestGroup_Tests, filter && *filter ? filter : nullptr,
+                                   ImGuiTestRunFlags_RunFromCommandLine);
+    };
+    // HelloImGui's own PostSwap hook steps the running test forward each frame; this watches for the queue
+    // draining and asks the app to exit via m_params.appShallExit, as a window-close request does.
+    m_params.callbacks.AfterSwap = [this]()
+    {
+        ImGuiTestEngine *engine = GetImGuiTestEngine();
+        if (engine && m_params.callbacks.registerTestsCalled && ImGuiTestEngine_IsTestQueueEmpty(engine))
+        {
+            ImGuiTestEngineResultSummary summary;
+            ImGuiTestEngine_GetResultSummary(engine, &summary);
+            m_test_engine_tested    = summary.CountTested;
+            m_test_engine_succeeded = summary.CountSuccess;
+            m_params.appShallExit   = true;
+        }
+    };
+}
+#endif
 
 void HDRViewApp::draw_tweak_window()
 {
@@ -98,9 +244,6 @@ void HDRViewApp::draw_developer_windows()
                     {
                         ImPlot::SetupAxes("input", "encoded", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
 
-                        ImPlot::PushStyleVar(ImPlotStyleVar_LineWeight, 2.f);
-                        ImPlot::PushStyleVar(ImPlotStyleVar_MarkerSize, 2.f);
-
                         auto f = [](float x) { return to_linear(x, tf); };
                         auto g = [](float y) { return from_linear(y, tf); };
 
@@ -118,12 +261,15 @@ void HDRViewApp::draw_developer_windows()
                             xs2[i] = g(ys2[i]);
                         }
 
-                        ImPlot::SetNextMarkerStyle(ImPlotMarker_Circle);
-                        ImPlot::PlotLine("to_linear", xs1, ys1, N);
-                        ImPlot::SetNextMarkerStyle(ImPlotMarker_Square);
-                        ImPlot::PlotLine("from_linear", xs2, ys2, N);
+                        ImPlotSpec spec;
+                        spec.LineWeight = 2.f;
+                        spec.MarkerSize = 2.f;
 
-                        ImPlot::PopStyleVar(2);
+                        spec.Marker = ImPlotMarker_Circle;
+                        ImPlot::PlotLine("to_linear", xs1, ys1, N, spec);
+                        spec.Marker = ImPlotMarker_Square;
+                        ImPlot::PlotLine("from_linear", xs2, ys2, N, spec);
+
                         ImPlot::EndPlot();
                     }
                     ImGui::EndTabItem();
@@ -135,9 +281,10 @@ void HDRViewApp::draw_developer_windows()
                     {
                         ImPlot::SetupAxes("Wavelength", "Intensity", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
 
-                        ImPlot::PushStyleVar(ImPlotStyleVar_LineWeight, 2.f);
-                        ImPlot::PushStyleVar(ImPlotStyleVar_MarkerSize, 2.f);
-                        ImPlot::PushStyleVar(ImPlotStyleVar_Marker, ImPlotMarker_Circle);
+                        ImPlotSpec spec;
+                        spec.LineWeight = 2.f;
+                        spec.Marker     = ImPlotMarker_Circle;
+                        spec.MarkerSize = 2.f;
 
                         for (WhitePoint n = WhitePoint_FirstNamed; n <= WhitePoint_LastNamed; ++n)
                         {
@@ -149,9 +296,8 @@ void HDRViewApp::draw_developer_windows()
                             ImPlot::PlotLine(name.c_str(), spectrum.values.data(), (int)spectrum.values.size(),
                                              (spectrum.max_wavelength - spectrum.min_wavelength) /
                                                  (spectrum.values.size() - 1),
-                                             spectrum.min_wavelength);
+                                             spectrum.min_wavelength, spec);
                         }
-                        ImPlot::PopStyleVar(3);
                         ImPlot::EndPlot();
                     }
                     ImGui::EndTabItem();
@@ -163,20 +309,22 @@ void HDRViewApp::draw_developer_windows()
                     {
                         ImPlot::SetupAxes("Wavelength", "Intensity", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
 
-                        ImPlot::PushStyleVar(ImPlotStyleVar_LineWeight, 2.f);
-                        ImPlot::PushStyleVar(ImPlotStyleVar_MarkerSize, 2.f);
-                        ImPlot::PushStyleVar(ImPlotStyleVar_Marker, ImPlotMarker_Circle);
+                        ImPlotSpec spec;
+                        spec.LineWeight = 2.f;
+                        spec.Marker     = ImPlotMarker_Circle;
+                        spec.MarkerSize = 2.f;
+                        // the three curves are interleaved in one float3 array
+                        spec.Stride = sizeof(float3);
 
                         auto &xyz       = CIE_XYZ_spectra();
                         auto  increment = (xyz.max_wavelength - xyz.min_wavelength) / xyz.values.size();
                         ImPlot::PlotLine("X", (const float *)&xyz.values[0].x, (int)xyz.values.size(), increment,
-                                         xyz.min_wavelength, ImPlotLineFlags_None, 0, sizeof(float3));
+                                         xyz.min_wavelength, spec);
                         ImPlot::PlotLine("Y", (const float *)&xyz.values[0].y, (int)xyz.values.size(), increment,
-                                         xyz.min_wavelength, ImPlotLineFlags_None, 0, sizeof(float3));
+                                         xyz.min_wavelength, spec);
                         ImPlot::PlotLine("Z", (const float *)&xyz.values[0].z, (int)xyz.values.size(), increment,
-                                         xyz.min_wavelength, ImPlotLineFlags_None, 0, sizeof(float3));
+                                         xyz.min_wavelength, spec);
 
-                        ImPlot::PopStyleVar(3);
                         ImPlot::EndPlot();
                     }
 
@@ -191,112 +339,519 @@ void HDRViewApp::draw_developer_windows()
     }
 }
 
-void HDRViewApp::draw_pixel_inspector_window()
+void HDRViewApp::draw_history_window()
+{
+    auto img = current_image();
+    if (!img)
+    {
+        ImGui::TextDisabled("No image loaded.");
+        return;
+    }
+
+    auto &history = img->history;
+
+    ImGui::IconButton(action("Undo"));
+    ImGui::SameLine();
+    ImGui::IconButton(action("Redo"));
+    ImGui::SameLine();
+
+    // Only worth saying once there is one: most steps are a pair of lambdas and hold nothing.
+    if (const size_t held = history.memory_usage(); held > 0)
+        ImGui::TextDisabled("%d step%s, %s", history.size(), history.size() == 1 ? "" : "s",
+                            fmt::format("{:.1H}", human_readible{held}).c_str());
+    else
+        ImGui::TextDisabled("%d step%s", history.size(), history.size() == 1 ? "" : "s");
+
+    ImGui::Separator();
+
+    // The state to move to once the list has been drawn: stepping mid-list would renumber the rows still
+    // to be drawn.
+    int target = -1;
+
+    if (ImGui::BeginChild("##History list", ImVec2(0, 0), ImGuiChildFlags_None))
+    {
+        // One row per state, not per entry: state 0 is the image as it was opened, and state k is the image
+        // after entries 0 through k-1. The cursor is numbered the same way.
+        for (int state = 0; state <= history.size(); ++state)
+        {
+            ImGui::PushID(state);
+
+            const bool current = state == history.current_state();
+            const bool undone  = state > history.current_state();
+
+            // Everything past the cursor is what redo would reapply; faded, since it is still reachable.
+            if (undone)
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+
+            const string name = state == 0 ? "Opened" : history.entry_name(state - 1);
+            const string icon = state == 0 ? ICON_MY_OPEN_IMAGE : ICON_MY_HISTORY;
+
+            if (ImGui::Selectable(fmt::format("{} {}", icon, name).c_str(), current, ImGuiSelectableFlags_AllowOverlap))
+                target = state;
+
+            // Which state the file on disk holds, so it is clear how far back a save can be undone to.
+            if (state == history.saved_state())
+            {
+                ImGui::SameLine();
+                ImGui::TextDisabled(ICON_MY_SAVE_AS);
+                ImGui::Tooltip("This is the state the image was last saved in.");
+            }
+
+            // What this step costs to be able to go back past, right-aligned so the names stay readable.
+            // Blank, not "0 B", for a step that stores no pixels, as a flip undone by flipping back does.
+            if (const size_t held = state > 0 ? history.entry_memory_usage(state - 1) : 0; held > 0)
+            {
+                const string text = fmt::format("{:.1H}", human_readible{held});
+                const float  w    = ImGui::CalcTextSize(text.c_str()).x;
+                ImGui::SameLine(ImGui::GetContentRegionAvail().x - w - ImGui::GetStyle().ItemSpacing.x);
+                ImGui::TextDisabled("%s", text.c_str());
+            }
+
+            if (undone)
+                ImGui::PopStyleColor();
+
+            ImGui::PopID();
+        }
+    }
+    ImGui::EndChild();
+
+    // Clicking a row walks there one entry at a time: each entry knows how to reverse the one edit it
+    // describes and nothing knows how to skip. The cursor read here is the current image's, whose history
+    // this window shows, while undo()/redo() step every selected image.
+    if (target >= 0)
+    {
+        while (history.current_state() > target && undo()) {}
+        while (history.current_state() < target && redo()) {}
+    }
+}
+
+void HDRViewApp::draw_statistics_window()
 {
     if (!current_image())
-        return;
-
-    auto PixelHeader = [](const string &title, int2 &pixel, bool *p_visible = nullptr)
     {
-        bool open = ImGui::CollapsingHeader(title.c_str(), p_visible, ImGuiTreeNodeFlags_DefaultOpen);
+        ImGui::TextDisabled("No image loaded.");
+        return;
+    }
 
-        ImGuiInputTextFlags_ flags = p_visible ? ImGuiInputTextFlags_None : ImGuiInputTextFlags_ReadOnly;
-        ImGui::BeginDisabled(p_visible == nullptr);
-        // slightly convoluted process to show the coordinates as drag elements within the header
-        ImGui::SameLine();
-        float drag_size =
-            0.5f * (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemInnerSpacing.x - ImGui::GetFrameHeight());
-        if (drag_size > EmSize(1.f))
-        {
-            auto fpy = ImGui::GetStyle().FramePadding.y;
-            ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, 0.f);
-            auto y = ImGui::GetCursorPosY();
-            ImGui::SetCursorPosY(y + fpy);
-            ImGui::SetNextItemWidth(drag_size);
-            ImGui::DragInt("##pixel x coordinates", &pixel.x, 1.f, 0, 0, "X: %d", flags);
-            ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
-            ImGui::SetCursorPosY(y + fpy);
-            ImGui::SetNextItemWidth(drag_size);
-            ImGui::DragInt("##pixel y coordinates", &pixel.y, 1.f, 0, 0, "Y: %d", flags);
-            ImGui::PopStyleVar();
-        }
-        else
-            ImGui::NewLine();
+    current_image()->draw_histogram();
 
+    // Label column of the Statistics and Watched pixels tables below: bold, to read as a header against the
+    // values beside it.
+    auto bold_font = font("sans bold");
+
+    // ImGui::SeparatorText("Selection");
+    if (ImGui::PE::Begin("SelectionPE", ImGuiTableFlags_Resizable | ImGuiTableFlags_NoBordersInBodyUntilResize))
+    {
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed,
+                                ImGui::CalcTextSize("Selection").x + ImGui::GetStyle().CellPadding.x);
+        ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, 0.f);
+
+        ImGui::PE::Entry("Selection",
+                         [&]
+                         {
+                             // Same width budget as ChannelValuesRow (N boxes + a trailing swatch-sized
+                             // slot), but these boxes are editable DragInts and the trailing slot holds a
+                             // "clear the selection" close button.
+                             float col_w   = ImGui::PE::ColumnWidth(1);
+                             float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
+                             float sz      = ImGui::GetFontSize();
+                             float box_w   = ImMax((col_w - 4.f * spacing - sz) / 4.f, 1.f);
+
+                             int *comps[4]  = {&m_roi_live.min.x, &m_roi_live.min.y, &m_roi_live.max.x,
+                                               &m_roi_live.max.y};
+                             bool committed = false;
+                             for (int c = 0; c < 4; ++c)
+                             {
+                                 if (c > 0)
+                                     ImGui::SameLine(0.f, spacing);
+                                 ImGui::SetNextItemWidth(box_w);
+                                 ImGui::DragInt(fmt::format("##roi{}", c).c_str(), comps[c]);
+                                 if (ImGui::IsItemDeactivatedAfterEdit())
+                                     committed = true;
+                             }
+                             // A cleared selection is the inverted box, whose corners are INT_MAX and
+                             // INT_MIN, and size() is max minus min, which overflows on it.
+                             const int2 extent = m_roi_live.has_volume() ? m_roi_live.size() : int2{0};
+                             ImGui::SetItemTooltip("W x H: (%d x %d)", extent.x, extent.y);
+                             if (committed)
+                                 m_roi = m_roi_live;
+
+                             ImGui::SameLine(0.f, spacing);
+                             ImGui::BeginDisabled(!m_roi_live.has_volume());
+                             if (ImGui::CloseButton(ImGui::GetID("##deselect"), ImGui::GetCursorScreenPos()))
+                                 m_roi = m_roi_live = Box2i{int2{0}};
+                             ImGui::EndDisabled();
+                             ImGui::SetItemTooltip("Clear the selection.");
+
+                             return committed;
+                         });
+
+        ImGui::PopStyleVar();
+        ImGui::PE::End();
+    }
+
+    ImGui::SeparatorText("Statistics");
+
+    // Draws one PE::TreeNode row: the value column holds X/Y coordinate boxes (draggable for watched pixels,
+    // disabled for the hovered pixel, since ReadOnly blocks only keyboard entry) plus, for watched pixels, a
+    // trailing delete button. Children, when open, are Current/Reference/Composite ChannelValuesRow entries.
+    // Returns true if the delete button was clicked.
+    auto PixelTreeNodePE = [&](const string &icon_title, int2 &pixel, int3 &color_mode, bool editable, bool show_delete)
+    {
+        bool deleted = false;
+        // SpanAllColumns extends the tree node's click rect across the whole row (see TreeNodeBehavior() in
+        // imgui_widgets.cpp), claiming it before the X/Y/delete controls below are drawn; AllowOverlap defers
+        // that claim so a later overlapping widget can take the click, as CollapsingHeader's own close button
+        // does.
+        bool open = ImGui::PE::TreeNode(icon_title.c_str(),
+                                        ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_SpanFullWidth |
+                                            ImGuiTreeNodeFlags_SpanAllColumns | ImGuiTreeNodeFlags_AllowOverlap);
+        ImGui::TableNextColumn();
+        // Row's own top-left, before anything else is drawn in this column: the reference point for the close
+        // button below, matching CollapsingHeader's own (g.LastItemData.Rect.Min.y + FramePadding.y).
+        ImVec2 row_screen_pos = ImGui::GetCursorScreenPos();
+
+        float col_w   = ImGui::PE::ColumnWidth(1);
+        float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
+        // GetFontSize(), not GetFrameHeight(): the children rows are drawn compact (FramePadding.y == 0),
+        // so their ChannelValuesRow swatch slot is FontSize wide, while this row still has the ambient
+        // padding.
+        float sz = ImGui::GetFontSize();
+        // Two inter-item gaps (X-to-Y, Y-to-close-slot), and always the swatch-sized slot ChannelValuesRow
+        // reserves, so the X/Y boxes end at the same place whether or not show_delete.
+        float drag_size = ImMax((col_w - 2.f * spacing - sz) * 0.5f, 1.f);
+
+        ImGuiInputTextFlags_ flags = editable ? ImGuiInputTextFlags_None : ImGuiInputTextFlags_ReadOnly;
+        ImGui::BeginDisabled(!editable);
+        auto fpy = ImGui::GetStyle().FramePadding.y;
+        ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, 0.f);
+        auto y0 = ImGui::GetCursorPosY();
+        ImGui::SetCursorPosY(y0 + fpy);
+        ImGui::SetNextItemWidth(drag_size);
+        ImGui::DragInt("##x", &pixel.x, 1.f, 0, 0, "X: %d", flags);
+        ImGui::SameLine(0.f, spacing);
+        ImGui::SetCursorPosY(y0 + fpy);
+        ImGui::SetNextItemWidth(drag_size);
+        ImGui::DragInt("##y", &pixel.y, 1.f, 0, 0, "Y: %d", flags);
+        ImGui::PopStyleVar();
         ImGui::EndDisabled();
 
-        return open;
+        if (show_delete)
+        {
+            ImGui::SameLine(0.f, spacing);
+            ImVec2 pos{ImGui::GetCursorScreenPos().x, row_screen_pos.y + ImGui::GetStyle().FramePadding.y};
+            if (ImGui::CloseButton(ImGui::GetID("##delete"), pos))
+                deleted = true;
+            ImGui::SetItemTooltip("Remove this watched pixel.");
+        }
+
+        if (open)
+        {
+            // Compact only for the value rows (the tree node/X/Y/delete row above stays full height).
+            ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, 0.f);
+
+            ImGui::PE::Entry("Current",
+                             [&]
+                             {
+                                 pixel_color_widget(pixel, color_mode.x, 0, editable, ImGui::PE::ColumnWidth(1));
+                                 return false;
+                             });
+
+            // Dims the "Reference" label itself too, not just its (already self-dimming) value row.
+            ImGui::BeginDisabled(!reference_image());
+            ImGui::PE::Entry("Reference",
+                             [&]
+                             {
+                                 pixel_color_widget(pixel, color_mode.y, 1, editable, ImGui::PE::ColumnWidth(1));
+                                 return false;
+                             });
+            ImGui::EndDisabled();
+
+            ImGui::PE::Entry("Composite",
+                             [&]
+                             {
+                                 pixel_color_widget(pixel, color_mode.z, 2, editable, ImGui::PE::ColumnWidth(1));
+                                 return false;
+                             });
+
+            ImGui::PopStyleVar();
+            ImGui::PE::TreePop();
+        }
+        return deleted;
     };
 
-    auto &io = ImGui::GetIO();
-
-    ImGui::SeparatorText("Selection:");
-    // float sz = ImGui::GetContentRegionAvail().x * 0.65f + ImGui::GetFrameHeight();
-    ImGui::SetNextItemWidth(-ImGui::CalcTextSize(" Min,Max ").x);
-    ImGui::DragInt4("Min,Max", &m_roi_live.min.x);
-    if (ImGui::IsItemDeactivatedAfterEdit())
-        m_roi = m_roi_live;
-    ImGui::SetItemTooltip("W x H: (%d x %d)", m_roi_live.size().x, m_roi_live.size().y);
-
-    ImGui::SeparatorText("Watched pixels:");
-
-    auto hovered_pixel = int2{pixel_at_app_pos(io.MousePos)};
-    if (PixelHeader(ICON_MY_CURSOR_ARROW "##hovered pixel", hovered_pixel))
+    if (ImGui::PE::Begin("StatisticsPE", ImGuiTableFlags_Resizable | ImGuiTableFlags_NoBordersInBodyUntilResize))
     {
-        static int3 color_mode = {0, 0, 0};
-        ImGui::PushID("Current");
-        pixel_color_widget(hovered_pixel, color_mode.x, 0);
-        ImGui::SetItemTooltip("Hovered pixel values in current channel.");
-        ImGui::PopID();
+        // Initial (still user-resizable) label-column width, fitting the widest label ("Maximum"), measured
+        // in the bold label font the rows themselves use.
+        ImGui::PushFont(bold_font, 0.f);
+        float label_col_w = ImGui::CalcTextSize("Maximum").x + ImGui::GetStyle().CellPadding.x;
+        ImGui::PopFont();
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, label_col_w);
+        ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, 0.f);
+        ImGui::PE::PushLabelFont(bold_font);
+        if (auto img = current_image())
+            img->draw_channel_stats();
+        ImGui::PE::PopLabelFont();
+        ImGui::PopStyleVar();
 
-        ImGui::PushID("Reference");
-        pixel_color_widget(hovered_pixel, color_mode.y, 1);
-        ImGui::SetItemTooltip("Hovered pixel values in reference channel.");
-        ImGui::PopID();
-
-        ImGui::PushID("Composite");
-        pixel_color_widget(hovered_pixel, color_mode.z, 2);
-        ImGui::SetItemTooltip("Hovered pixel values in composite.");
-        ImGui::PopID();
-
-        ImGui::Spacing();
+        ImGui::PE::End();
     }
 
-    ImGui::Checkbox("Show " ICON_MY_WATCHED_PIXEL "s in viewport", &m_draw_watched_pixels);
+    ImGui::SeparatorText("Watched pixels and measurements");
 
-    int delete_idx = -1;
-    for (int i = 0; i < (int)m_watched_pixels.size(); ++i)
+    ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, 0.f);
+    ImGui::Checkbox("Show " ICON_MY_WATCHED_PIXEL "s and " ICON_MY_RULER "s in viewport", &m_draw_watched_pixels);
+    ImGui::PopStyleVar();
+    if (ImGui::PE::Begin("WatchedPixelsPE", ImGuiTableFlags_Resizable | ImGuiTableFlags_NoBordersInBodyUntilResize))
     {
-        auto &wp = m_watched_pixels[i];
+        // Same initial-width pattern as the Statistics table above, sized to the widest child-row label
+        // ("Composite"), not the shorter top-level tree node labels.
+        ImGui::PushFont(bold_font, 0.f);
+        float label_col_w = ImGui::CalcTextSize("Composite").x + ImGui::GetStyle().CellPadding.x;
+        ImGui::PopFont();
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, label_col_w);
 
-        ImGui::PushID(i);
-        bool visible = true;
-        if (PixelHeader(fmt::format("{}{}", ICON_MY_WATCHED_PIXEL, i + 1), wp.pixel, &visible))
+        ImGui::PE::PushLabelFont(bold_font);
+
+        if (auto hp = last_hovered_pixel())
         {
-            ImGui::PushID("Current");
-            pixel_color_widget(wp.pixel, wp.color_mode.x, 0, true);
-            ImGui::SetItemTooltip("Pixel %s%d values in current channel.", ICON_MY_WATCHED_PIXEL, i + 1);
+            auto        hovered_pixel = *hp;
+            static int3 hover_color_mode{0, 0, 0};
+            // PE::TreeNode only keeps its own PushID(icon_title) alive while open, so a caller-owned PushID
+            // keeps the X/Y/delete controls' IDs stable across collapsed rows too.
+            ImGui::PushID("Mouse");
+            PixelTreeNodePE(ICON_MY_CURSOR_ARROW " Mouse", hovered_pixel, hover_color_mode, false, false);
             ImGui::PopID();
-
-            ImGui::PushID("Reference");
-            pixel_color_widget(wp.pixel, wp.color_mode.y, 1, true);
-            ImGui::SetItemTooltip("Pixel %s%d values in reference channel.", ICON_MY_WATCHED_PIXEL, i + 1);
-            ImGui::PopID();
-
-            ImGui::PushID("Composite");
-            pixel_color_widget(wp.pixel, wp.color_mode.z, 2, true);
-            ImGui::SetItemTooltip("Pixel %s%d values in composite.", ICON_MY_WATCHED_PIXEL, i + 1);
-            ImGui::PopID();
-
-            ImGui::Spacing();
         }
-        ImGui::PopID();
 
-        if (!visible)
-            delete_idx = i;
+        int pe_delete_idx = -1;
+        for (int i = 0; i < (int)m_watched_pixels.size(); ++i)
+        {
+            auto &wp = m_watched_pixels[i];
+            ImGui::PushID(i);
+            if (PixelTreeNodePE(fmt::format("{}{}", ICON_MY_WATCHED_PIXEL, i + 1), wp.pixel, wp.color_mode, true, true))
+                pe_delete_idx = i;
+            ImGui::PopID();
+        }
+        if (pe_delete_idx >= 0)
+            m_watched_pixels.erase(m_watched_pixels.begin() + pe_delete_idx);
+
+        // The ruler's measurements: length and angle on the row, with the two draggable ends below it.
+        pe_delete_idx = -1;
+        for (int i = 0; i < (int)m_toolbox.measurements.size(); ++i)
+        {
+            Measurement &m = m_toolbox.measurements[i];
+            ImGui::PushID("Measurement");
+            ImGui::PushID(i);
+            const bool open = ImGui::PE::TreeNode(fmt::format("{}{}", ICON_MY_RULER, i + 1).c_str(),
+                                                  ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_SpanFullWidth |
+                                                      ImGuiTreeNodeFlags_SpanAllColumns |
+                                                      ImGuiTreeNodeFlags_AllowOverlap);
+            ImGui::TableNextColumn();
+            const ImVec2 row_pos = ImGui::GetCursorScreenPos();
+            const float  spacing = ImGui::GetStyle().ItemInnerSpacing.x;
+            const float  sz      = ImGui::GetFontSize();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(fmt::format("{:.2f} px, {:.2f}°", m.length(), m.angle()).c_str());
+            // a delete button, placed where a watched pixel's row has its own
+            if (ImGui::CloseButton(ImGui::GetID("##delete"), ImVec2{row_pos.x + ImGui::PE::ColumnWidth(1) - sz,
+                                                                    row_pos.y + ImGui::GetStyle().FramePadding.y}))
+                pe_delete_idx = i;
+            ImGui::SetItemTooltip("Remove this measurement.");
+
+            if (open)
+            {
+                ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, 0.f);
+                for (auto [label, end] : {std::pair{"Start", &m.start}, std::pair{"End", &m.end}})
+                    ImGui::PE::Entry(label,
+                                     [&, end = end]
+                                     {
+                                         const float w =
+                                             ImMax((ImGui::PE::ColumnWidth(1) - 2.f * spacing - sz) * 0.5f, 1.f);
+                                         ImGui::SetNextItemWidth(w);
+                                         ImGui::DragInt("##x", &end->x, 1.f, 0, 0, "X: %d");
+                                         ImGui::SameLine(0.f, spacing);
+                                         ImGui::SetNextItemWidth(w);
+                                         ImGui::DragInt("##y", &end->y, 1.f, 0, 0, "Y: %d");
+                                         return false;
+                                     });
+                ImGui::PopStyleVar();
+                ImGui::PE::TreePop();
+            }
+            ImGui::PopID();
+            ImGui::PopID();
+        }
+        if (pe_delete_idx >= 0)
+            m_toolbox.measurements.erase(m_toolbox.measurements.begin() + pe_delete_idx);
+
+        ImGui::PE::PopLabelFont();
+        ImGui::PE::End();
     }
-    if (delete_idx >= 0)
-        m_watched_pixels.erase(m_watched_pixels.begin() + delete_idx);
+}
+
+std::vector<std::pair<int, int>> HDRViewApp::selected_targets() const
+{
+    std::vector<std::pair<int, int>> out;
+    for (size_t i : m_visible_images)
+    {
+        const auto &img = m_images[i];
+        for (int g : img->selected_groups())
+            if (img->groups[size_t(g)].visible)
+                out.emplace_back(int(i), g);
+    }
+    return out;
+}
+
+std::vector<ImagePtr> HDRViewApp::selected_images()
+{
+    std::vector<ImagePtr> out;
+    for (size_t i : m_visible_images)
+        if (m_images[i]->is_selected())
+            out.push_back(m_images[i]);
+
+    // Visible only, and the current image is always both visible and selected, so an empty result means the
+    // panel has never had a say.
+    if (out.empty())
+        if (auto img = current_image())
+            out.push_back(img);
+
+    return out;
+}
+
+void HDRViewApp::set_current_image_index(int index, bool force)
+{
+    if (!(force || is_valid(index)))
+        return;
+
+    if (!is_valid(index))
+    {
+        m_current = index;
+        return;
+    }
+
+    set_current_group(index, m_images[size_t(index)]->selected_group);
+}
+
+void HDRViewApp::set_current_group(int index, int group)
+{
+    m_current = index;
+
+    auto img = image(index);
+    if (!img)
+        return;
+
+    if (img->is_valid_group(group))
+        img->selected_group = group;
+
+    // Nothing to reconcile against while a channel filter leaves the image with no group to show.
+    if (!img->is_valid_group(img->selected_group))
+        return;
+
+    // If the target wasn't already selected, deselect the others: a click outside the selection starts a
+    // new one, while one inside it only moves current.
+    if (!img->is_group_selected(img->selected_group))
+    {
+        for (auto &i : m_images) i->deselect_all();
+        img->select_group(img->selected_group);
+    }
+}
+
+void HDRViewApp::select_group_alone(int index, int group)
+{
+    auto img = image(index);
+    if (!img || !img->is_valid_group(group))
+        return;
+
+    for (auto &i : m_images) i->deselect_all();
+    set_current_group(index, group);
+}
+
+void HDRViewApp::toggle_group_selected(int index, int group)
+{
+    // logic:
+    // if the target is not selected, then select it
+    // if the target is already selected, then deselect it (but only if some other target is selected)
+    //   if it was also the current target, then need to find a different current one from the selected
+
+    auto img = image(index);
+    if (!img || !img->is_valid_group(group))
+        return;
+
+    if (!img->is_group_selected(group))
+    {
+        img->select_group(group);
+        return;
+    }
+
+    auto selected = selected_targets();
+    if (selected.size() < 2)
+        return;
+
+    img->select_group(group, false);
+
+    if (index == m_current && group == img->selected_group)
+        for (const auto &[i, g] : selected)
+            if (i != index || g != group)
+            {
+                set_current_group(i, g);
+                break;
+            }
+}
+
+void HDRViewApp::select_image_range_to(int index)
+{
+    auto pos = [this](int i)
+    {
+        auto it = std::find(m_visible_images.begin(), m_visible_images.end(), size_t(i));
+        return it == m_visible_images.end() ? -1 : int(it - m_visible_images.begin());
+    };
+
+    const int to = pos(index);
+    if (to < 0)
+        return;
+
+    const int current = pos(m_current);
+    const int from    = current < 0 ? to : current;
+    for (int v = std::min(from, to); v <= std::max(from, to); ++v)
+    {
+        auto &img = m_images[m_visible_images[size_t(v)]];
+        img->select_group(img->selected_group);
+    }
+
+    // The far end is selected by the loop above, so set_current_image_index() moves current into the range
+    // without collapsing the selection onto it.
+    set_current_image_index(index);
+}
+
+void HDRViewApp::select_group_range_to(int index, int group)
+{
+    // Every visible target, in the order the panel lists them: images in list order, and within each, its
+    // groups in the order build_layers_and_groups() created them, which is layer order.
+    std::vector<std::pair<int, int>> targets;
+    for (size_t i : m_visible_images)
+        for (int g = 0; g < (int)m_images[i]->groups.size(); ++g)
+            if (m_images[i]->groups[size_t(g)].visible)
+                targets.emplace_back(int(i), g);
+
+    auto pos = [&targets](int i, int g)
+    {
+        auto it = std::find(targets.begin(), targets.end(), std::pair{i, g});
+        return it == targets.end() ? -1 : int(it - targets.begin());
+    };
+
+    const int to = pos(index, group);
+    if (to < 0)
+        return;
+
+    auto      cur     = current_image();
+    const int current = cur ? pos(m_current, cur->selected_group) : -1;
+    const int from    = current < 0 ? to : current;
+
+    for (int t = std::min(from, to); t <= std::max(from, to); ++t)
+        m_images[size_t(targets[size_t(t)].first)]->select_group(targets[size_t(t)].second);
+
+    set_current_group(index, group);
 }
 
 void HDRViewApp::update_visibility()
@@ -362,40 +917,14 @@ void HDRViewApp::update_visibility()
     //
     // compute short (i.e. unique) names for visible images
 
-    // determine common vs. unique parts of visible filenames
-    auto [begin_short_offset, end_short_offset] = find_common_prefix_suffix(visible_image_names);
-    // we'll add ellipses, so don't shorten if we don't save much space
-    if (begin_short_offset <= 4)
-        begin_short_offset = 0;
-    if (end_short_offset <= 4)
-        end_short_offset = 0;
-    for (auto img : m_images)
-    {
-        if (!img->visible)
-            continue;
+    // m_visible_images and visible_image_names were appended to together above, so they index each other.
+    auto short_names = shorten_names(visible_image_names);
+    for (size_t n = 0; n < m_visible_images.size(); ++n) m_images[m_visible_images[n]]->short_name = short_names[n];
 
-        auto   long_name   = img->file_and_partname();
-        size_t short_begin = begin_short_offset;
-        size_t short_end   = std::max(long_name.size() - (size_t)end_short_offset, short_begin);
-
-        // Extend beginning and ending of short region to entire word/number
-        if (isalnum(long_name[short_begin]))
-            while (short_begin > 0 && isalnum(long_name[short_begin - 1])) --short_begin;
-        if (isalnum(long_name[short_end - 1]))
-            while (short_end < long_name.size() && isalnum(long_name[short_end])) ++short_end;
-
-        // just use the filename if all file paths are identical
-        if (short_begin == short_end)
-            img->short_name = get_filename(img->file_and_partname());
-        else
-            img->short_name = long_name.substr(short_begin, short_end - short_begin);
-
-        // add ellipses to indicate where we shortened
-        if (short_begin != 0)
-            img->short_name = "..." + img->short_name;
-        if (short_end != long_name.size())
-            img->short_name = img->short_name + "...";
-    }
+    // Filtering moves current and the group it shows by assignment above, not through set_current_group(),
+    // so the rule that the current target is selected is restored here.
+    if (auto img = current_image())
+        set_current_group(m_current, img->selected_group);
 
     set_image_textures();
 }
@@ -409,7 +938,7 @@ void HDRViewApp::draw_file_window()
             const bool is_selected = (m_blend_mode == n);
             if (ImGui::Selectable(blend_mode_names()[n].c_str(), is_selected))
             {
-                m_blend_mode = (BlendMode_)n;
+                m_blend_mode = n;
                 spdlog::debug("Switching to blend mode {}.", n);
             }
 
@@ -444,9 +973,12 @@ void HDRViewApp::draw_file_window()
     static char filter_buffer[256] = {0};
 
     const ImVec2 button_size = ImGui::IconButtonSize();
+    // The buttons after the filter sit closer to each other than to it, as the parts of one control.
+    const float button_gap = ImGui::GetStyle().ItemInnerSpacing.x;
 
     bool show_button = m_file_filter.IsActive() || m_channel_filter.IsActive(); // save here to avoid flicker
-    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 2.f * (button_size.x + ImGui::GetStyle().ItemSpacing.x));
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x - 3.f * button_size.x -
+                            2.f * button_gap);
     ImGui::SetNextItemAllowOverlap();
     if (ImGui::InputTextWithHint("##file filter", ICON_MY_FILTER " Filter 'file pattern:channel pattern'",
                                  filter_buffer, IM_ARRAYSIZE(filter_buffer)))
@@ -495,9 +1027,16 @@ void HDRViewApp::draw_file_window()
     ImGui::Tooltip(m_short_names ? "Click to show full filenames."
                                  : "Click to show only the unique portion of each file name.");
 
+    ImGui::SameLine(0.f, button_gap);
+    if (ImGui::IconButton(m_left_align_names ? ICON_MY_ALIGN_NAMES_LEFT "##align names button"
+                                             : ICON_MY_ALIGN_NAMES_RIGHT "##align names button"))
+        m_left_align_names = !m_left_align_names;
+    ImGui::Tooltip(m_left_align_names ? "Click to right-align file names, cutting long names off at the left."
+                                      : "Click to left-align file names, cutting long names off at the right.");
+
     static const string s_view_mode_icons[] = {ICON_MY_NO_CHANNEL_GROUP, ICON_MY_LIST_VIEW, ICON_MY_TREE_VIEW};
 
-    ImGui::SameLine();
+    ImGui::SameLine(0.f, button_gap);
     if (ImGui::BeginComboButton("##channel list mode", s_view_mode_icons[m_file_list_mode].data()))
     {
         auto old_mode = m_file_list_mode;
@@ -576,11 +1115,30 @@ void HDRViewApp::draw_file_window()
         int hidden_groups  = 0;
         int image_to_close = -1;
 
+        // The image rows' font depends only on the list mode, so push it once around the whole list, before
+        // the clipper is set up, so the row height it measures is the height rows are drawn at.
+        ImGui::PushFont(m_file_list_mode == 0 ? m_sans_regular : m_sans_bold, ImGui::GetStyle().FontSizeBase);
+
         // currently we only support the clipper when each image is one row
         bool             use_clipper = m_file_list_mode == 0;
         ImGuiListClipper clipper;
         if (use_clipper)
+        {
             clipper.Begin((int)m_visible_images.size());
+
+            // A pending scroll-to-selection request is consumed inside the per-row loop below, which the
+            // clipper only enters for rows it decided to draw. Without this, a request made while the target
+            // is scrolled out of view would never reach its SetScrollHereY() call and would stay pending.
+            if (m_scroll_to_next_frame >= -0.5f && is_valid(m_current))
+            {
+                auto it = find(m_visible_images.begin(), m_visible_images.end(), (size_t)m_current);
+                if (it != m_visible_images.end())
+                {
+                    int vi = int(it - m_visible_images.begin());
+                    clipper.IncludeItemsByIndex(vi, vi + 1);
+                }
+            }
+        }
         // the loop conditions here are to execute this outer loop once if we are not using the clipper, and execute it
         // as long as clipper.Step() returns true otherwise
         for (int iter = 0; (!use_clipper && iter < 1) || (use_clipper && clipper.Step()); ++iter)
@@ -593,28 +1151,17 @@ void HDRViewApp::draw_file_window()
                 auto &img          = m_images[i];
                 bool  is_current   = m_current == i;
                 bool  is_reference = m_reference == i;
+                bool  is_selected  = img->is_selected();
 
                 ImGuiTreeNodeFlags node_flags = base_node_flags;
 
-                ImGui::PushFont(m_file_list_mode == 0 ? m_sans_regular : m_sans_bold, ImGui::GetStyle().FontSizeBase);
-
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                ImGui::PushRowColors(is_current, is_reference, ImGui::GetIO().KeyShift);
-                ImGui::TextAligned2(1.0f, -FLT_MIN, fmt::format("{}", vi + 1).c_str());
-
-                ImGui::TableNextColumn();
-
-                if (is_current || is_reference)
+                if (is_current || is_reference || is_selected)
                     node_flags |= ImGuiTreeNodeFlags_Selected;
                 if (m_file_list_mode == 0)
-                {
                     node_flags |= ImGuiTreeNodeFlags_Leaf;
-                    ImGui::Unindent(ImGui::GetTreeNodeToLabelSpacing());
-                }
 
-                auto &selected_group =
-                    img->groups[(is_reference && !is_current) ? img->reference_group : img->selected_group];
+                auto  &selected_group = img->groups[img->active_group_index(
+                    is_reference && !is_current ? Target_Secondary : Target_Primary)];
                 string group_name =
                     selected_group.num_channels == 1 ? selected_group.name : "(" + selected_group.name + ")";
                 auto  &channel    = img->channels[selected_group.channels[0]];
@@ -622,12 +1169,23 @@ void HDRViewApp::draw_file_window()
                 string filename   = (m_short_names ? img->short_name : img->file_and_partname()) +
                                   (m_file_list_mode ? "" : img->delimiter() + layer_path + group_name);
 
-                bool open = ImGui::TreeNodeEx((void *)(intptr_t)i, node_flags, "%s", "");
+                // Marks edits that exist only in memory; kept whichever end of the name is cut short.
+                const string modified = img->history.is_modified() ? " *" : "";
+
+                // Drawn with an empty label -- SpanAllColumns still makes this the row's click target -- so
+                // the icon and truncated filename below can be laid out by hand afterward.
+                bool open = ImGui::TreeRow((void *)(intptr_t)i, node_flags, "", [&]
+                                           { ImGui::TextAligned2(1.0f, -FLT_MIN, fmt::format("{}", vi + 1).c_str()); },
+                                           [&]
+                                           {
+                                               if (m_file_list_mode == 0)
+                                                   ImGui::Unindent(ImGui::GetTreeNodeToLabelSpacing());
+                                               ImGui::PushRowColors(is_current, is_reference, ImGui::GetIO().KeyShift,
+                                                                    is_selected);
+                                           });
                 auto icon = img->groups.size() > 1 ? ICON_MY_IMAGES : ICON_MY_IMAGE;
                 ImGui::SameLine(0.f, 0.f);
-                string the_text = ImGui::TruncatedText(filename, icon);
-
-                ImGui::PopStyleColor(3);
+                string the_text = ImGui::TruncatedText(filename, icon, !m_left_align_names, modified);
 
                 // Add right-click context menu
                 ImGui::PushFont(m_sans_regular, 0.f);
@@ -649,7 +1207,7 @@ void HDRViewApp::draw_file_window()
                     ImGui::BeginDisabled(is_current);
                     if (ImGui::MenuItem("Select as current image"))
                     {
-                        m_current = i;
+                        set_current_image_index(i);
                         set_image_textures();
                     }
                     ImGui::EndDisabled();
@@ -670,12 +1228,19 @@ void HDRViewApp::draw_file_window()
 
                 if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen())
                 {
-                    if (ImGui::GetIO().KeyShift)
+                    // Shift is the reference modifier, so the selection chords are ctrl/cmd and
+                    // ctrl/cmd+shift. An image row stands for the group the image is showing.
+                    auto &io = ImGui::GetIO();
+                    if (io.KeyCtrl && io.KeyShift)
+                        select_image_range_to(i);
+                    else if (io.KeyCtrl)
+                        toggle_group_selected(i, img->selected_group);
+                    else if (io.KeyShift)
                         m_reference = is_reference ? -1 : i;
                     else
-                        m_current = i;
+                        select_group_alone(i, img->selected_group);
                     set_image_textures();
-                    spdlog::trace("Setting image {} to the {} image", i, is_reference ? "reference" : "current");
+                    spdlog::trace("Clicked image {}; current is {}, reference is {}", i, m_current, m_reference);
                 }
 
                 if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_None))
@@ -725,7 +1290,7 @@ void HDRViewApp::draw_file_window()
 
                 ImGui::TextUnformatted(icon);
                 ImGui::SameLine(0.f, 0.f);
-                ImGui::TextAligned2(1.0f, -FLT_MIN, the_text.c_str());
+                ImGui::TextAligned2(m_left_align_names ? 0.f : 1.f, -FLT_MIN, the_text.c_str());
 
                 if (open)
                 {
@@ -762,13 +1327,11 @@ void HDRViewApp::draw_file_window()
 
                     ImGui::PopFont();
 
-                    if (open)
-                        ImGui::TreePop();
+                    ImGui::TreePop();
                 }
-
-                ImGui::PopFont();
             }
         }
+        ImGui::PopFont();
 
         int hidden_images = num_images() - num_visible_images();
         if (hidden_images || hidden_groups)
@@ -815,7 +1378,7 @@ void HDRViewApp::draw_file_window()
         ImGui::SameLine();
 
         ImGui::SetNextItemWidth(std::max(EmSize(1.f), ImGui::GetContentRegionAvail().x));
-        if (ImGui::SliderFloat("##Playback speed", &m_playback_speed, 0.1f, 60.f, "%.1f fps",
+        if (ImGui::SliderFloat("##Playback speed", &m_playback_speed, 0.1f, 60.f, "%.3f fps",
                                ImGuiInputTextFlags_EnterReturnsTrue))
             m_playback_speed = clamp(m_playback_speed, 1.f / 20.f, 60.f);
     }

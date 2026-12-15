@@ -1,4 +1,4 @@
-/** \file app.cpp
+/** \file theme.cpp
     \author Wojciech Jarosz
 */
 
@@ -11,14 +11,6 @@
 using namespace std;
 using namespace HelloImGui;
 
-// ── MFSR "darkroom instrument" palette ────────────────────────────────────────────────────────────
-// Mirrors the dashboard CSS vars in mfsr-eval-viz/src/app.css so the embedded HDRView reads as the
-// same tool. Hex → linear-ish sRGB float (channel/255). Primary accent is cyan (--ours #46c8d6);
-// amber (--dxo #e3a85c) is the sparing secondary; green (--ok)/red (--warn) are semantic.
-//   --bg #0b0c10  --bg-tint #14161e  --surface #15161d  --surface-2 #1c1e27
-//   --line #282b35  --line-2 #353945
-//   --ink #e9eaf1  --ink-dim #9398a6  --ink-faint #686d7b
-//   --ours #46c8d6  --dxo #e3a85c  --ok #6cc08a  --warn #e0736e
 static void apply_hdrview_dark_theme()
 {
     // Apply default style
@@ -28,105 +20,86 @@ static void apply_hdrview_dark_theme()
     // make things like radio buttons look nice and round
     style.CircleTessellationMaxError = 0.1f;
 
-    // Then apply modifications to ImGui style. Soft radii to match the dashboard's rounded surfaces.
+    // Then apply modifications to ImGui style
     style.DisabledAlpha            = 0.5f;
+    style.WindowRounding           = 0.f;
     style.WindowBorderSize         = 1.f;
     style.FrameBorderSize          = 1.f;
     style.WindowMenuButtonPosition = ImGuiDir_Right;
     style.WindowPadding            = ImVec2(8, 8);
-    style.FrameRounding            = 5;
-    style.PopupRounding            = 6;
-    style.ChildRounding            = 6;
-    style.GrabRounding             = 5;
-    style.ScrollbarRounding        = 6;
-    style.TabRounding              = 6;
-    style.WindowRounding           = 7;
+    style.FrameRounding            = 3;
+    style.PopupRounding            = 4;
+    style.GrabRounding             = 2;
+    style.ScrollbarRounding        = 4;
+    style.TabRounding              = 4;
+    style.WindowRounding           = 6;
     style.DockingSeparatorSize     = 2;
     style.SeparatorTextBorderSize  = 1;
     style.TabBarBorderSize         = 2;
-    style.FramePadding             = ImVec2(5, 4);
+    style.FramePadding             = ImVec2(4, 4);
 
-    // ── palette (sRGB float) ──
-    const ImVec4 bg        = ImVec4(0.043f, 0.047f, 0.063f, 1.00f); // --bg        #0b0c10
-    const ImVec4 surface   = ImVec4(0.082f, 0.086f, 0.114f, 1.00f); // --surface   #15161d
-    const ImVec4 surface2  = ImVec4(0.110f, 0.118f, 0.153f, 1.00f); // --surface-2 #1c1e27
-    const ImVec4 line      = ImVec4(0.157f, 0.169f, 0.208f, 1.00f); // --line      #282b35
-    const ImVec4 line2     = ImVec4(0.208f, 0.224f, 0.271f, 1.00f); // --line-2    #353945
-    const ImVec4 ink       = ImVec4(0.914f, 0.918f, 0.945f, 1.00f); // --ink       #e9eaf1
-    const ImVec4 ink_dim   = ImVec4(0.576f, 0.596f, 0.651f, 1.00f); // --ink-dim   #9398a6
-    const ImVec4 ink_faint = ImVec4(0.408f, 0.427f, 0.482f, 1.00f); // --ink-faint #686d7b
-    // primary accent — cyan (--ours #46c8d6)
-    const ImVec4 cyan      = ImVec4(0.275f, 0.784f, 0.839f, 1.00f);
-    const ImVec4 cyan_dim  = ImVec4(0.196f, 0.541f, 0.580f, 1.00f); // a darker cyan for resting selection
-    const ImVec4 cyan_soft = ImVec4(0.275f, 0.784f, 0.839f, 0.16f); // ~--ours-soft (translucent fill)
-    const ImVec4 cyan_hi   = ImVec4(0.443f, 0.886f, 0.937f, 1.00f); // a brighter cyan for the active/hover peak
-    // secondary accent — amber (--dxo #e3a85c), used sparingly
-    const ImVec4 amber     = ImVec4(0.890f, 0.659f, 0.361f, 1.00f);
-    const ImVec4 warn      = ImVec4(0.878f, 0.451f, 0.431f, 1.00f); // --warn #e0736e
-
-    ImVec4 *colors                = style.Colors;
-    colors[ImGuiCol_Text]         = ink;
-    colors[ImGuiCol_TextDisabled] = ink_faint;
-    colors[ImGuiCol_WindowBg]     = surface;
-    colors[ImGuiCol_ChildBg]      = bg;
-    colors[ImGuiCol_PopupBg]      = surface;
-    colors[ImGuiCol_Border]       = line;
-    colors[ImGuiCol_BorderShadow] = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
-    // Frames (inputs, sliders, combos) sit on surface-2; hover/active pick up a cyan tint.
-    colors[ImGuiCol_FrameBg]        = surface2;
-    colors[ImGuiCol_FrameBgHovered] = ImVec4(0.275f, 0.784f, 0.839f, 0.20f);
-    colors[ImGuiCol_FrameBgActive]  = ImVec4(0.275f, 0.784f, 0.839f, 0.32f);
-    colors[ImGuiCol_TitleBg]        = bg;
-    colors[ImGuiCol_TitleBgActive]  = surface2;
-    colors[ImGuiCol_TitleBgCollapsed]          = bg;
-    colors[ImGuiCol_MenuBarBg]                 = surface2;
-    colors[ImGuiCol_ScrollbarBg]               = ImVec4(0.043f, 0.047f, 0.063f, 0.60f);
-    colors[ImGuiCol_ScrollbarGrab]             = line2;
-    colors[ImGuiCol_ScrollbarGrabHovered]      = ink_dim;
-    colors[ImGuiCol_ScrollbarGrabActive]       = cyan;
-    colors[ImGuiCol_CheckMark]                 = cyan;
-    colors[ImGuiCol_SliderGrab]                = cyan_dim;
-    colors[ImGuiCol_SliderGrabActive]          = cyan;
-    colors[ImGuiCol_Button]                    = surface2;
-    colors[ImGuiCol_ButtonHovered]             = line2;
-    colors[ImGuiCol_ButtonActive]              = cyan_dim;
-    // Headers (selectables, collapsing headers, the selected image in the list) read cyan.
-    colors[ImGuiCol_Header]                    = cyan_soft;
-    colors[ImGuiCol_HeaderHovered]             = ImVec4(0.275f, 0.784f, 0.839f, 0.28f);
-    colors[ImGuiCol_HeaderActive]              = cyan_dim;
-    colors[ImGuiCol_Separator]                 = line;
-    colors[ImGuiCol_SeparatorHovered]          = line2;
-    colors[ImGuiCol_SeparatorActive]           = cyan;
-    colors[ImGuiCol_ResizeGrip]                = line2;
-    colors[ImGuiCol_ResizeGripHovered]         = ImVec4(0.275f, 0.784f, 0.839f, 0.50f);
-    colors[ImGuiCol_ResizeGripActive]          = cyan;
-    colors[ImGuiCol_InputTextCursor]           = cyan;
-    colors[ImGuiCol_TabHovered]                = ImVec4(0.275f, 0.784f, 0.839f, 0.28f);
-    colors[ImGuiCol_Tab]                       = surface2;
-    colors[ImGuiCol_TabSelected]               = cyan_dim;
-    colors[ImGuiCol_TabSelectedOverline]       = cyan;
-    colors[ImGuiCol_TabDimmed]                 = bg;
-    colors[ImGuiCol_TabDimmedSelected]         = line2;
-    colors[ImGuiCol_TabDimmedSelectedOverline] = cyan_dim;
-    colors[ImGuiCol_DockingPreview]            = cyan_soft;
-    colors[ImGuiCol_DockingEmptyBg]            = bg;
-    colors[ImGuiCol_PlotLines]                 = cyan;
-    colors[ImGuiCol_PlotLinesHovered]          = cyan_hi;
-    colors[ImGuiCol_PlotHistogram]             = amber;       // secondary accent, sparing
-    colors[ImGuiCol_PlotHistogramHovered]      = warn;
-    colors[ImGuiCol_TableHeaderBg]             = surface2;
-    colors[ImGuiCol_TableBorderStrong]         = line2;
-    colors[ImGuiCol_TableBorderLight]          = line;
+    ImVec4 *colors                             = style.Colors;
+    // opaque, since ImPlot dims a hidden legend entry by clearing bits of its alpha, which can erase translucent text
+    colors[ImGuiCol_Text]                      = ImVec4(0.76f, 0.76f, 0.76f, 1.00f);
+    colors[ImGuiCol_TextDisabled]              = ImVec4(0.50f, 0.50f, 0.50f, 0.71f);
+    colors[ImGuiCol_WindowBg]                  = ImVec4(0.20f, 0.20f, 0.20f, 1.00f);
+    colors[ImGuiCol_ChildBg]                   = ImVec4(0.04f, 0.04f, 0.04f, 0.20f);
+    colors[ImGuiCol_PopupBg]                   = ImVec4(0.15f, 0.15f, 0.15f, 1.00f);
+    colors[ImGuiCol_Border]                    = ImVec4(0.08f, 0.08f, 0.08f, 1.00f);
+    colors[ImGuiCol_BorderShadow]              = ImVec4(1.00f, 1.00f, 1.00f, 0.16f);
+    colors[ImGuiCol_FrameBg]                   = ImVec4(0.16f, 0.16f, 0.16f, 1.00f);
+    colors[ImGuiCol_FrameBgHovered]            = ImVec4(1.00f, 1.00f, 1.00f, 0.20f);
+    colors[ImGuiCol_FrameBgActive]             = ImVec4(0.39f, 0.39f, 0.39f, 1.00f);
+    colors[ImGuiCol_TitleBg]                   = ImVec4(0.20f, 0.20f, 0.20f, 1.00f);
+    colors[ImGuiCol_TitleBgActive]             = ImVec4(0.10f, 0.10f, 0.10f, 1.00f);
+    colors[ImGuiCol_TitleBgCollapsed]          = ImVec4(0.08f, 0.08f, 0.08f, 1.00f);
+    colors[ImGuiCol_MenuBarBg]                 = ImVec4(0.10f, 0.10f, 0.10f, 1.00f);
+    colors[ImGuiCol_ScrollbarBg]               = ImVec4(0.20f, 0.20f, 0.20f, 1.00f);
+    colors[ImGuiCol_ScrollbarGrab]             = ImVec4(0.28f, 0.28f, 0.28f, 1.00f);
+    colors[ImGuiCol_ScrollbarGrabHovered]      = ImVec4(0.39f, 0.39f, 0.39f, 1.00f);
+    colors[ImGuiCol_ScrollbarGrabActive]       = ImVec4(0.24f, 0.47f, 0.81f, 1.00f);
+    colors[ImGuiCol_CheckMark]                 = ImVec4(1.00f, 1.00f, 1.00f, 1.00f);
+    colors[ImGuiCol_SliderGrab]                = ImVec4(0.39f, 0.39f, 0.39f, 1.00f);
+    colors[ImGuiCol_SliderGrabActive]          = ImVec4(0.24f, 0.47f, 0.81f, 1.00f);
+    colors[ImGuiCol_Button]                    = ImVec4(1.00f, 1.00f, 1.00f, 0.06f);
+    colors[ImGuiCol_ButtonHovered]             = ImVec4(1.00f, 1.00f, 1.00f, 0.13f);
+    colors[ImGuiCol_ButtonActive]              = ImVec4(0.24f, 0.47f, 0.81f, 1.00f);
+    colors[ImGuiCol_Header]                    = ImVec4(0.18f, 0.34f, 0.59f, 1.00f);
+    colors[ImGuiCol_HeaderHovered]             = ImVec4(0.24f, 0.47f, 0.81f, 1.00f);
+    colors[ImGuiCol_HeaderActive]              = ImVec4(0.29f, 0.58f, 1.00f, 1.00f);
+    colors[ImGuiCol_Separator]                 = ImVec4(1.00f, 1.00f, 1.00f, 0.12f);
+    colors[ImGuiCol_SeparatorHovered]          = ImVec4(0.39f, 0.39f, 0.39f, 1.00f);
+    colors[ImGuiCol_SeparatorActive]           = ImVec4(0.24f, 0.47f, 0.81f, 1.00f);
+    colors[ImGuiCol_ResizeGrip]                = ImVec4(1.00f, 1.00f, 1.00f, 0.25f);
+    colors[ImGuiCol_ResizeGripHovered]         = ImVec4(0.39f, 0.39f, 0.39f, 1.00f);
+    colors[ImGuiCol_ResizeGripActive]          = ImVec4(0.24f, 0.47f, 0.81f, 1.00f);
+    colors[ImGuiCol_InputTextCursor]           = ImVec4(1.00f, 1.00f, 1.00f, 1.00f);
+    colors[ImGuiCol_TabHovered]                = ImVec4(0.30f, 0.58f, 1.00f, 1.00f);
+    colors[ImGuiCol_Tab]                       = ImVec4(0.33f, 0.33f, 0.33f, 1.00f);
+    colors[ImGuiCol_TabSelected]               = ImVec4(0.24f, 0.47f, 0.81f, 1.00f);
+    colors[ImGuiCol_TabSelectedOverline]       = ImVec4(0.30f, 0.58f, 1.00f, 0.00f);
+    colors[ImGuiCol_TabDimmed]                 = ImVec4(0.27f, 0.27f, 0.27f, 1.00f);
+    colors[ImGuiCol_TabDimmedSelected]         = ImVec4(0.24f, 0.47f, 0.81f, 1.00f);
+    colors[ImGuiCol_TabDimmedSelectedOverline] = ImVec4(0.30f, 0.58f, 1.00f, 0.00f);
+    colors[ImGuiCol_DockingPreview]            = ImVec4(0.24f, 0.47f, 0.81f, 1.00f);
+    colors[ImGuiCol_DockingEmptyBg]            = ImVec4(0.18f, 0.18f, 0.18f, 1.00f);
+    colors[ImGuiCol_PlotLines]                 = ImVec4(0.47f, 0.47f, 0.47f, 1.00f);
+    colors[ImGuiCol_PlotLinesHovered]          = ImVec4(1.00f, 0.39f, 0.00f, 1.00f);
+    colors[ImGuiCol_PlotHistogram]             = ImVec4(0.59f, 0.59f, 0.59f, 1.00f);
+    colors[ImGuiCol_PlotHistogramHovered]      = ImVec4(1.00f, 0.39f, 0.00f, 1.00f);
+    colors[ImGuiCol_TableHeaderBg]             = ImVec4(0.16f, 0.16f, 0.16f, 1.00f);
+    colors[ImGuiCol_TableBorderStrong]         = ImVec4(0.12f, 0.12f, 0.12f, 1.00f);
+    colors[ImGuiCol_TableBorderLight]          = ImVec4(0.24f, 0.24f, 0.24f, 1.00f);
     colors[ImGuiCol_TableRowBg]                = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
-    colors[ImGuiCol_TableRowBgAlt]             = ImVec4(1.00f, 1.00f, 1.00f, 0.03f);
-    colors[ImGuiCol_TextLink]                  = cyan;
-    colors[ImGuiCol_TextSelectedBg]            = cyan_soft;
-    colors[ImGuiCol_TreeLines]                 = line2;
-    colors[ImGuiCol_DragDropTarget]            = amber;
-    colors[ImGuiCol_NavCursor]                 = cyan;
-    colors[ImGuiCol_NavWindowingHighlight]     = cyan;
-    colors[ImGuiCol_NavWindowingDimBg]         = ImVec4(0.043f, 0.047f, 0.063f, 0.60f);
-    colors[ImGuiCol_ModalWindowDimBg]          = ImVec4(0.043f, 0.047f, 0.063f, 0.65f);
+    colors[ImGuiCol_TableRowBgAlt]             = ImVec4(1.00f, 1.00f, 1.00f, 0.08f);
+    colors[ImGuiCol_TextLink]                  = ImVec4(0.30f, 0.58f, 1.00f, 1.00f);
+    colors[ImGuiCol_TextSelectedBg]            = ImVec4(1.00f, 1.00f, 1.00f, 0.16f);
+    colors[ImGuiCol_TreeLines]                 = ImVec4(0.43f, 0.43f, 0.50f, 0.50f);
+    colors[ImGuiCol_DragDropTarget]            = ImVec4(0.24f, 0.47f, 0.81f, 1.00f);
+    colors[ImGuiCol_NavCursor]                 = ImVec4(0.24f, 0.47f, 0.81f, 1.00f);
+    colors[ImGuiCol_NavWindowingHighlight]     = ImVec4(0.24f, 0.47f, 0.81f, 1.00f);
+    colors[ImGuiCol_NavWindowingDimBg]         = ImVec4(0.00f, 0.00f, 0.00f, 0.59f);
+    colors[ImGuiCol_ModalWindowDimBg]          = ImVec4(0.00f, 0.00f, 0.00f, 0.59f);
 }
 
 static void apply_hdrview_light_theme()
@@ -233,8 +206,16 @@ const char *Theme::name(int t)
 
 static void apply(int theme)
 {
+    // Applying a theme replaces the whole ImGuiStyle. FontScaleDpi belongs to Hello ImGui, which sets it
+    // from the display's DPI, so carry it across.
+    float dpi_scale = ImGui::GetStyle().FontScaleDpi;
+
     if (theme >= 0)
     {
+        // A built-in theme's style function starts from the live style and sets only the fields it
+        // defines, so reset first, or it inherits the previous theme's geometry and DPI scaling.
+        ImGui::GetStyle() = ImGuiStyle();
+
         ImGuiTheme::ImGuiTheme_ t                               = (ImGuiTheme::ImGuiTheme_)theme;
         GetRunnerParams()->imGuiWindowParams.tweakedTheme.Theme = t;
         ImGuiTheme::ApplyTheme(t);
@@ -245,6 +226,20 @@ static void apply(int theme)
         apply_hdrview_light_theme();
 
     // otherwise, its a custom theme, and we keep the parameters that were read from the config file
+
+    if (theme != Theme::CUSTOM_THEME)
+    {
+        ImGuiStyle &style  = ImGui::GetStyle();
+        style.FontScaleDpi = dpi_scale;
+
+        // The reset above cleared FontSizeBase, but within a frame Dear ImGui writes the current font size back
+        // into it on every font change. It takes a new base size only through _NextFrameFontSizeBase, as its style
+        // editor does, so ask for the size it starts with: the default font's.
+        const ImGuiIO &io   = ImGui::GetIO();
+        const ImFont  *font = io.FontDefault ? io.FontDefault : io.Fonts->Fonts.Size ? io.Fonts->Fonts[0] : nullptr;
+        if (font && font->LegacySize > 0.f)
+            style._NextFrameFontSizeBase = font->LegacySize;
+    }
 }
 
 void Theme::set(int t)
@@ -259,6 +254,16 @@ void Theme::set(int t)
     theme = t;
 
     apply(theme);
+
+    // apply() leaves non-custom themes at nominal, DPI-unscaled geometry. Hello ImGui scales geometry for
+    // DPI only on the second frame after startup (HandleDpiOnSecondFrame()), so a theme set after that
+    // needs it reapplied here.
+    if (theme != CUSTOM_THEME)
+    {
+        float dpi_scale = GetRunnerParams()->dpiAwareParams.dpiWindowSizeFactor;
+        if (dpi_scale > 1.f)
+            ImGui::GetStyle().ScaleAllSizes(dpi_scale);
+    }
 }
 
 void Theme::load(json j)
@@ -358,7 +363,11 @@ void Theme::load(json j)
             read_float1("DockingSeparatorSize", style.DockingSeparatorSize);
             read_float1("FontSizeBase", style.FontSizeBase);
             read_float1("FontScaleMain", style.FontScaleMain);
-            read_float1("FontScaleDpi", style.FontScaleDpi);
+            // FontScaleDpi belongs to Hello ImGui, which sets it from the current display, so a value saved
+            // against a different monitor must not be restored over it. A file still carrying the key has the
+            // DPI factor baked into FontSizeBase; divide it back out. Saving drops the key.
+            if (j_style.contains("FontScaleDpi") && style.FontScaleDpi > 0.f)
+                style.FontSizeBase /= style.FontScaleDpi;
             read_float1("CircleTessellationMaxError", style.CircleTessellationMaxError);
             if (j_style.contains("WindowMenuButtonPosition"))
                 style.WindowMenuButtonPosition = (ImGuiDir)j_style["WindowMenuButtonPosition"].get<int>();
@@ -445,7 +454,6 @@ void Theme::save(json &j, float dpiWindowSizeFactor) const
     j_style["DockingSeparatorSize"]        = style.DockingSeparatorSize;
     j_style["FontSizeBase"]                = style.FontSizeBase;
     j_style["FontScaleMain"]               = style.FontScaleMain;
-    j_style["FontScaleDpi"]                = style.FontScaleDpi;
     j_style["CircleTessellationMaxError"]  = style.CircleTessellationMaxError;
     j_style["WindowMenuButtonPosition"]    = (int)style.WindowMenuButtonPosition;
 

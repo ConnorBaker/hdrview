@@ -5,15 +5,17 @@
 //
 
 #include "png.h"
-#include "app.h"
 #include "colorspace.h"
 #include "image.h"
+#include "imageio/alpha.h"
+#include "imageio/hdr_metadata.h"
+#include "imageio/image_loader.h"
+#include "save_options.h"
 
 #include <stdexcept>
 
 struct PNGSaveOptions
 {
-    float            gain            = 1.f;
     bool             dither          = true;
     TransferFunction tf              = TransferFunction::sRGB;
     int              data_type_index = 0;
@@ -36,12 +38,14 @@ vector<ImagePtr> load_png_image(istream &is, string_view filename, const ImageLo
     throw runtime_error("PNG support not enabled in this build.");
 }
 
-void save_png_image(const Image &img, std::ostream &os, std::string_view filename, float gain, bool sRGB, bool dither)
+void save_png_image(const Image &, std::ostream &, std::string_view, bool, bool, bool, TransferFunction, int)
 {
     throw runtime_error("PNG support not enabled in this build.");
 }
 
-PNGSaveOptions *png_parameters_gui() { return &s_opts; }
+PNGSaveOptions *png_parameters_gui(SaveContext &) { return &s_opts; }
+
+bool png_offers_tf(TransferFunction) { return false; }
 
 void save_png_image(const Image &img, std::ostream &os, std::string_view filename, const PNGSaveOptions *params)
 {
@@ -117,20 +121,20 @@ int decode_ascii_hex_to_binary(uint8_t u8[], size_t length)
     bool    valid[256];
     uint8_t value[256];
     for (int i = 0; i < 256; i++) valid[i] = false;
-    for (char i = '0'; i <= '9'; i++)
+    for (int i = '0'; i <= '9'; i++)
     {
         valid[i] = true;
-        value[i] = i - '0';
+        value[i] = uint8_t(i - '0');
     }
-    for (char i = 'a'; i <= 'f'; i++)
+    for (int i = 'a'; i <= 'f'; i++)
     {
         valid[i] = true;
-        value[i] = 10 + i - 'a';
+        value[i] = uint8_t(10 + i - 'a');
     }
-    for (char i = 'A'; i <= 'F'; i++)
+    for (int i = 'A'; i <= 'F'; i++)
     {
         valid[i] = true;
-        value[i] = 10 + i - 'A';
+        value[i] = uint8_t(10 + i - 'A');
     }
 
     for (size_t i = 0; i < length; i++)
@@ -225,6 +229,16 @@ string_view get_exif_text_as_binary(char *text, size_t len)
 #else
 #define PNG_cICP_SUPPORTED_ENABLED 0
 #endif
+#ifdef PNG_cLLI_SUPPORTED
+#define PNG_cLLI_SUPPORTED_ENABLED 1
+#else
+#define PNG_cLLI_SUPPORTED_ENABLED 0
+#endif
+#ifdef PNG_mDCV_SUPPORTED
+#define PNG_mDCV_SUPPORTED_ENABLED 1
+#else
+#define PNG_mDCV_SUPPORTED_ENABLED 0
+#endif
 #ifdef PNG_iCCP_SUPPORTED
 #define PNG_iCCP_SUPPORTED_ENABLED 1
 #else
@@ -254,6 +268,8 @@ json get_png_info()
     features["PROGRESSIVE_READ"] = (bool)PNG_PROGRESSIVE_READ_SUPPORTED_ENABLED;
     features["iCCP"]             = (bool)PNG_iCCP_SUPPORTED_ENABLED;
     features["cICP"]             = (bool)PNG_cICP_SUPPORTED_ENABLED;
+    features["cLLI"]             = (bool)PNG_cLLI_SUPPORTED_ENABLED;
+    features["mDCV"]             = (bool)PNG_mDCV_SUPPORTED_ENABLED;
 
     j["features"] = features;
     return j;
@@ -310,6 +326,7 @@ vector<ImagePtr> load_png_image(istream &is, string_view filename, const ImageLo
     png_uint_32 width, height;
     int         file_bit_depth, color_type, interlace;
     png_get_IHDR(png_ptr, info_ptr.get(), &width, &height, &file_bit_depth, &color_type, &interlace, nullptr, nullptr);
+    check_image_dimensions(width, height, "PNG");
 
     // Convert palette to RGB, expand bit depths to 16-bit, add alpha if needed
     png_set_palette_to_rgb(png_ptr);
@@ -424,8 +441,8 @@ vector<ImagePtr> load_png_image(istream &is, string_view filename, const ImageLo
     {
         spdlog::info("Found chromaticities chunk: R({:.4f},{:.4f}) G({:.4f},{:.4f}) B({:.4f},{:.4f}) W({:.4f},{:.4f})",
                      rx, ry, gx, gy, bx, by, wx, wy);
-        *chr = Chromaticities{float2((float)rx, (float)ry), float2((float)gx, (float)gy), float2((float)bx, (float)by),
-                              float2((float)wx, (float)wy)};
+        chr = Chromaticities{float2((float)rx, (float)ry), float2((float)gx, (float)gy), float2((float)bx, (float)by),
+                             float2((float)wx, (float)wy)};
         metadata["header"]["cHRM"] = {
             {"value", {rx, ry, gx, gy, bx, by, wx, wy}},
             {"string", fmt::format("R: ({:.4f},{:.4f})\nG: ({:.4f},{:.4f})\nB: ({:.4f},{:.4f})\nW: ({:.4f},{:.4f})", rx,
@@ -441,6 +458,22 @@ vector<ImagePtr> load_png_image(istream &is, string_view filename, const ImageLo
                                       {"type", "chromaticities"},
                                       {"description", "PNG cHRM chunk specifies the chromaticities of the image"}};
     }
+
+    // HDR light levels, which libpng only knows from 1.6.46 (PNG Third Edition); a -local build may link an
+    // older one
+#ifdef PNG_cLLI_SUPPORTED
+    double max_cll = 0., max_fall = 0.;
+    if (png_get_cLLI(png_ptr, info_ptr.get(), &max_cll, &max_fall))
+        add_content_light_level(metadata["header"], (float)max_cll, (float)max_fall, "PNG cLLI chunk");
+#endif
+#ifdef PNG_mDCV_SUPPORTED
+    double mwx, mwy, mrx, mry, mgx, mgy, mbx, mby, max_lum, min_lum;
+    if (png_get_mDCV(png_ptr, info_ptr.get(), &mwx, &mwy, &mrx, &mry, &mgx, &mgy, &mbx, &mby, &max_lum, &min_lum))
+        add_mastering_display(metadata["header"],
+                              Chromaticities{float2((float)mrx, (float)mry), float2((float)mgx, (float)mgy),
+                                             float2((float)mbx, (float)mby), float2((float)mwx, (float)mwy)},
+                              (float)min_lum, (float)max_lum, "PNG mDCV chunk");
+#endif
 
     CICPProfile cicp;
     bool        is_sRGB = false;
@@ -463,15 +496,17 @@ vector<ImagePtr> load_png_image(istream &is, string_view filename, const ImageLo
         {"type", "int"},
         {"description", "PNG sRGB chunk specifies that the image is in sRGB color space"}};
 
-    png_byte color_primaries;
-    png_byte transfer_function;
-    png_byte matrix_coefficients;
-    png_byte video_full_range_flag = 1;
-    string   cicp_desc =
+    string cicp_desc =
         "Coding-independent code points (CICP) is a way to signal the color properties of the image via four "
         "properties: color primaries (CP), transfer function (TF), matrix coefficients (MC), and full-range vs. "
         "narrow-range flag (FR).";
+    // full range unless the cICP chunk or the ICC profile's cicp tag below says otherwise; declared outside
+    // the #ifdef since the dequantization below reads it even without cICP support
+    png_byte video_full_range_flag = 1;
 #ifdef PNG_cICP_SUPPORTED
+    png_byte color_primaries;
+    png_byte transfer_function;
+    png_byte matrix_coefficients;
     if (png_get_cICP(png_ptr, info_ptr.get(), &color_primaries, &transfer_function, &matrix_coefficients,
                      &video_full_range_flag))
     {
@@ -507,8 +542,19 @@ vector<ImagePtr> load_png_image(istream &is, string_view filename, const ImageLo
             {"value", "<not present>"}, {"string", "<not present>"}, {"type", "array"}, {"description", cicp_desc}};
     }
 
-    // Done reading color chunks
-    //
+    // a file can carry its code points in the ICC profile's `cicp` tag (ICC.1:2022) instead of a cICP
+    // chunk, with the same narrow/full range flag; read it before the samples are dequantized below. The
+    // chunk wins when both are present, per PNG-3's priority order.
+    if (!cicp.valid() && !icc_profile.empty())
+        if (auto codes = icc_cicp_tag(icc_profile.data(), icc_profile.size()); codes.valid())
+        {
+            video_full_range_flag = codes.fr() ? 1 : 0;
+            spdlog::info("No cICP chunk; taking the video range ({}) from the ICC profile's cicp tag.",
+                         video_full_range_flag ? "full" : "narrow");
+        }
+
+        // Done reading color chunks
+        //
 
 #if defined(PNG_TEXT_SUPPORTED)
     /* png_get_text returns the number of text chunks and writes a pointer to
@@ -685,11 +731,15 @@ vector<ImagePtr> load_png_image(istream &is, string_view filename, const ImageLo
 #endif
 
         int3 size{int(frame_width), int(frame_height), channels};
-        auto image            = make_shared<Image>(size.xy(), size.z);
-        image->filename       = filename;
-        image->alpha_type     = size.z == 4 || size.z == 2 ? AlphaType_Straight : AlphaType_None;
+        auto image      = make_shared<Image>(size.xy(), size.z);
+        image->filename = filename;
+        // PNG's spec makes alpha unassociated; a file carries no signal of its own
+        image->set_transparency(size.z == 4 || size.z == 2 ? TransparencyType_Straight : TransparencyType_None,
+                                transparency_override_of(opts));
         image->chromaticities = chr;
         image->metadata       = metadata;
+        // a palette's IHDR depth counts bits per index; png_set_palette_to_rgb() expands those to 8-bit RGB
+        image->set_bits_per_sample(color_type == PNG_COLOR_TYPE_PALETTE ? 8 : file_bit_depth);
         if (exif.valid())
             image->exif = exif;
         if (!xmp_data.empty())
@@ -708,16 +758,16 @@ vector<ImagePtr> load_png_image(istream &is, string_view filename, const ImageLo
             }
         }
 
-        const auto             num_pixels        = size_t(size.x * size.y);
+        const auto             num_pixels        = size_t(size.x) * size.y;
         const auto             bytes_per_channel = size_t(bit_depth / 8);
         const auto             bytes_per_pixel   = bytes_per_channel * image->channels.size();
         std::vector<png_byte>  imagedata(num_pixels * bytes_per_pixel);
         std::vector<png_bytep> row_pointers(size.y);
-        for (int y = 0; y < size.y; ++y) row_pointers[y] = &imagedata[y * size.x * bytes_per_pixel];
+        for (int y = 0; y < size.y; ++y) row_pointers[y] = &imagedata[size_t(y) * size.x * bytes_per_pixel];
         png_read_image(png_ptr, row_pointers.data());
 
         // process and copy over the pixel data
-        std::vector<float> float_pixels(size.x * size.y * size.z);
+        std::vector<float> float_pixels((size_t)size.x * size.y * size.z);
         if (video_full_range_flag)
             for (size_t i = 0; i < float_pixels.size(); ++i)
                 float_pixels[i] = bit_depth == 16
@@ -733,6 +783,10 @@ vector<ImagePtr> load_png_image(istream &is, string_view filename, const ImageLo
             image->icc_data = icc_profile;
 
         string profile_desc = color_profile_name(chr ? named_color_gamut(*chr) : ColorGamut_Unspecified, tf);
+
+        // inverting the transfer function does not commute with multiplication by alpha; see alpha.h
+        unpremultiply_before_transfer(float_pixels.data(), size, image->transparency);
+
         if (opts.override_profile)
         {
             spdlog::info("Ignoring embedded color profile and linearizing using requested transfer function: {}",
@@ -782,6 +836,8 @@ vector<ImagePtr> load_png_image(istream &is, string_view filename, const ImageLo
                 spdlog::info("Image is already in linear color space.");
         }
 
+        repremultiply_after_transfer(float_pixels.data(), size, image->transparency);
+
         image->metadata["color profile"] = profile_desc;
 
         for (int c = 0; c < size.z; ++c)
@@ -792,8 +848,51 @@ vector<ImagePtr> load_png_image(istream &is, string_view filename, const ImageLo
     return images;
 }
 
-void save_png_image(const Image &img, ostream &os, string_view /*filename*/, float gain, bool dither, bool interlaced,
-                    bool sixteen_bit, TransferFunction tf)
+namespace
+{
+
+// How this build can record a transfer function in a PNG. Shared by the writer and the save-options GUI so
+// the two cannot disagree. gAMA stores the exponent taking file samples toward linear light, inverted
+// (1/2.2 for a 2.2 encode), so only a pure power curve has an exact gAMA representation.
+struct TransferSignalling
+{
+    double file_gamma     = 0.0;   ///< gAMA value to write; 0 when the transfer function has no gAMA equivalent
+    bool   gamma_is_exact = true;  ///< false when gAMA merely approximates the transfer function
+    bool   srgb_chunk     = false; ///< the sRGB chunk describes it, if the primaries are sRGB's too
+};
+
+TransferSignalling transfer_signaling(TransferFunction tf)
+{
+    switch (tf.type)
+    {
+    case TransferFunction::Linear: return {1.0, true, false};
+    case TransferFunction::Gamma: return {(tf.gamma > 0.f) ? 1.0 / double(tf.gamma) : 0.0, true, false};
+    // sRGB is piecewise, and 1/2.2 its long-standing gAMA approximation; BT.709 decodes as BT.1886's plain 2.4
+    case TransferFunction::sRGB: return {1.0 / 2.2, false, true};
+    case TransferFunction::ITU: return {1.0 / 2.4, true, false};
+    default: return {}; // PQ, HLG, the log curves and the rest: cICP, an ICC profile, or nothing
+    }
+}
+
+// cICP names a transfer function exactly, but libpng before 1.6.45 cannot write it and most readers still ignore
+// it, so the older chunks go in alongside.
+constexpr bool k_can_write_cicp = PNG_cICP_SUPPORTED_ENABLED;
+
+} // namespace
+
+bool png_offers_tf(TransferFunction tf)
+{
+    if (tf.type == TransferFunction::Unspecified || tf.type == TransferFunction::Invalid)
+        return false;
+    // cICP names every transfer function that gAMA cannot state exactly; without it, one needs the sRGB chunk, an
+    // exact gAMA or an ICC profile
+    const auto signaling = transfer_signaling(tf);
+    return k_can_write_cicp || signaling.srgb_chunk || (signaling.file_gamma > 0.0 && signaling.gamma_is_exact) ||
+           ICCProfile::can_describe(tf);
+}
+
+void save_png_image(const Image &img, ostream &os, string_view /*filename*/, bool dither, bool interlaced,
+                    bool sixteen_bit, TransferFunction tf, int compression_level)
 {
     Timer                       timer;
     int                         w = 0, h = 0, n = 0;
@@ -808,11 +907,11 @@ void save_png_image(const Image &img, ostream &os, string_view /*filename*/, flo
 
     if (sixteen_bit)
     {
-        pixels16 = img.as_interleaved<uint16_t>(&w, &h, &n, gain, tf, dither, true, cicp_primaries < 0);
+        pixels16 = img.as_interleaved<uint16_t>(&w, &h, &n, tf, dither, true, cicp_primaries < 0);
         if (is_little_endian())
         {
             // Swap bytes for each 16-bit pixel (big-endian required by PNG)
-            for (int i = 0; i < w * h * n; ++i)
+            for (size_t i = 0, num_samples = (size_t)w * h * n; i < num_samples; ++i)
             {
                 uint16_t v  = pixels16[i];
                 pixels16[i] = (v >> 8) | (v << 8);
@@ -822,7 +921,7 @@ void save_png_image(const Image &img, ostream &os, string_view /*filename*/, flo
     }
     else
     {
-        pixels8 = img.as_interleaved<uint8_t>(&w, &h, &n, gain, tf, dither, true, cicp_primaries < 0);
+        pixels8 = img.as_interleaved<uint8_t>(&w, &h, &n, tf, dither, true, cicp_primaries < 0);
         pixels  = pixels8.get();
     }
 
@@ -872,6 +971,8 @@ void save_png_image(const Image &img, ostream &os, string_view /*filename*/, flo
     png_set_IHDR(png_ptr, info_ptr.get(), w, h, bit_depth, color_type,
                  interlaced ? PNG_INTERLACE_ADAM7 : PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
                  PNG_FILTER_TYPE_DEFAULT);
+    if (compression_level >= 0)
+        png_set_compression_level(png_ptr, compression_level > 9 ? 9 : compression_level);
 
     if (img.chromaticities)
     {
@@ -882,15 +983,82 @@ void save_png_image(const Image &img, ostream &os, string_view /*filename*/, flo
     }
 
 #ifdef PNG_cICP_SUPPORTED
-    // if cicp_primaries are unrecognized (< 0), we already converted values to sRGB/BT.709
-    png_byte color_primaries = png_byte(cicp_primaries < 0 ? 1 : cicp_primaries); // e.g. 1 for BT.709, 9 for BT.2020
+    // Primaries HDRView does not know were converted to BT.709 above, and an image that records none is taken
+    // to be in BT.709's, so both are written as BT.709. A transfer function with no CICP code, such as most gammas,
+    // gets no cICP at all, since a reader would let one override the gAMA chunk that does describe it.
+    png_byte color_primaries = png_byte(cicp_primaries <= 2 ? 1 : cicp_primaries); // e.g. 1 for BT.709, 9 for BT.2020
     png_byte transfer_function =
-        (png_byte)transfer_function_to_CICP(tf); // e.g. 13 for sRGB/BT.709, 8 for linear, 16 for PQ
+        (png_byte)transfer_function_to_CICP(tf); // e.g. 13 for sRGB, 1 for BT.709, 8 for linear, 16 for PQ
     png_byte matrix_coefficients = 0;            // e.g. 0 for RGB
     png_byte video_full_range    = 1;            // 1 for full range, 0 for limited
 
-    png_set_cICP(png_ptr, info_ptr.get(), color_primaries, transfer_function, matrix_coefficients, video_full_range);
+    if (transfer_function != 0)
+        png_set_cICP(png_ptr, info_ptr.get(), color_primaries, transfer_function, matrix_coefficients,
+                     video_full_range);
 #endif
+
+    // An HDR encoding says how bright its content is, and on what display it was mastered when that is known
+    if (is_hdr_encoding(tf))
+    {
+#ifdef PNG_cLLI_SUPPORTED
+        // at most PQ's peak of 10,000 cd/m^2, which no HDR encoding exceeds, keeping them in libpng's fixed point
+        const auto cll  = measure_content_light_level(img, cicp_primaries < 0);
+        const auto peak = [](float nits) { return std::clamp(nits, 0.f, 10000.f); };
+        png_set_cLLI(png_ptr, info_ptr.get(), peak(cll.max_cll), peak(cll.max_fall));
+#endif
+#ifdef PNG_mDCV_SUPPORTED
+        if (const auto md = mastering_display(img.metadata.value("header", json::object())))
+            png_set_mDCV(png_ptr, info_ptr.get(), md->primaries.white.x, md->primaries.white.y, md->primaries.red.x,
+                         md->primaries.red.y, md->primaries.green.x, md->primaries.green.y, md->primaries.blue.x,
+                         md->primaries.blue.y, md->max_nits, md->min_nits);
+#endif
+    }
+
+    // the sRGB chunk asserts the whole colorspace, primaries included, so it may only be written when those
+    // are sRGB's: BT.709 (1), unspecified (2, where no cHRM is written and a reader assumes sRGB), or
+    // unrecognized (< 0, where the pixels were converted to sRGB above). A wide gamut gets cHRM instead, with
+    // the transfer function in gAMA or the ICC profile below.
+    const bool primaries_are_srgb = cicp_primaries < 0 || cicp_primaries == 1 || cicp_primaries == 2;
+    const auto signaling          = transfer_signaling(tf);
+
+    const bool srgb_chunk = signaling.srgb_chunk && primaries_are_srgb;
+    if (srgb_chunk)
+        png_set_sRGB(png_ptr, info_ptr.get(), PNG_sRGB_INTENT_PERCEPTUAL);
+
+    // An SDR transfer function that neither an sRGB chunk nor an exact gAMA states, the sRGB curve over wide
+    // primaries among them, also gets an ICC profile, for a reader that ignores its cICP code to fall back on. The
+    // PNG spec forbids an sRGB chunk beside an iCCP chunk, and such a file has none.
+    std::vector<uint8_t> icc;
+    const bool           exact_gama = signaling.file_gamma > 0.0 && signaling.gamma_is_exact;
+    if (!is_hdr_encoding(tf) && !srgb_chunk && !exact_gama)
+    {
+        const auto chr = (cicp_primaries < 0 || !img.chromaticities) ? Chromaticities{} : *img.chromaticities;
+        icc            = (n <= 2 ? ICCProfile::Gray(chr.white, tf) : ICCProfile::RGB(chr, tf)).bytes();
+        if (!icc.empty())
+            png_set_iCCP(png_ptr, info_ptr.get(), "ICC profile", PNG_COMPRESSION_TYPE_BASE, icc.data(),
+                         (png_uint_32)icc.size());
+    }
+
+    if (signaling.file_gamma > 0.0)
+    {
+        png_set_gAMA(png_ptr, info_ptr.get(), signaling.file_gamma);
+        if (!signaling.gamma_is_exact)
+            spdlog::debug("PNG: approximating the {} curve as gAMA {:.5f} for readers that ignore cICP",
+                          transfer_function_name(tf), signaling.file_gamma);
+    }
+    else if (!icc.empty())
+        ; // the ICC profile states the transfer function
+    else if (!k_can_write_cicp)
+        // writing anyway would encode the pixels with this transfer function while recording none at all
+        throw runtime_error(fmt::format("PNG: cannot record the {} transfer function. It has no gAMA or sRGB "
+                                        "equivalent, and this build's libpng ({}) predates the cICP chunk added "
+                                        "in 1.6.45. Save to a format that can carry it, or rebuild against a "
+                                        "newer libpng.",
+                                        transfer_function_name(tf), PNG_LIBPNG_VER_STRING));
+    else
+        // correct, and read so by Photoshop, Chromium and macOS's ImageIO; only a reader that ignores cICP takes
+        // it as sRGB
+        spdlog::debug("PNG: the {} curve is recorded only in the cICP chunk", transfer_function_name(tf));
 
     png_write_info(png_ptr, info_ptr.get());
 
@@ -910,30 +1078,10 @@ void save_png_image(const Image &img, ostream &os, string_view /*filename*/, flo
     png_write_end(png_ptr, info_ptr.get());
 }
 
-PNGSaveOptions *png_parameters_gui()
+PNGSaveOptions *png_parameters_gui(SaveContext &ctx)
 {
-    if (ImGui::PE::Begin("libPNG Save Options", ImGuiTableFlags_Resizable | ImGuiTableFlags_NoBordersInBodyUntilResize))
+    if (begin_options_table(ctx))
     {
-        ImGui::TableSetupColumn("one", ImGuiTableColumnFlags_None);
-        ImGui::TableSetupColumn("two", ImGuiTableColumnFlags_WidthStretch);
-
-        ImGui::PE::Entry(
-            "Gain",
-            [&]
-            {
-                ImGui::BeginGroup();
-                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::IconButtonSize().x -
-                                        ImGui::GetStyle().ItemInnerSpacing.x);
-                auto changed = ImGui::SliderFloat("##Gain", &s_opts.gain, 0.1f, 10.0f);
-                ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
-                if (ImGui::IconButton(ICON_MY_EXPOSURE))
-                    s_opts.gain = exp2f(hdrview()->exposure());
-                ImGui::Tooltip("Set gain from the current viewport exposure value.");
-                ImGui::EndGroup();
-                return changed;
-            },
-            "Multiply the pixels by this value before saving.");
-
         ImGui::PE::Entry(
             "Transfer function",
             [&]
@@ -942,6 +1090,8 @@ PNGSaveOptions *png_parameters_gui()
                 {
                     for (int i = TransferFunction::Linear; i <= TransferFunction::DCI_P3; ++i)
                     {
+                        if (!png_offers_tf({(TransferFunction::Type_)i, s_opts.tf.gamma}))
+                            continue;
                         bool is_selected = (s_opts.tf.type == (TransferFunction::Type_)i);
                         if (ImGui::Selectable(
                                 transfer_function_name({(TransferFunction::Type_)i, s_opts.tf.gamma}).c_str(),
@@ -964,12 +1114,16 @@ PNGSaveOptions *png_parameters_gui()
         ImGui::PE::Checkbox("Interlaced", &s_opts.interlaced);
         ImGui::PE::Combo("Pixel format", &s_opts.data_type_index, "UInt8\0UInt16\0");
 
+        if (reset_entry())
+            s_opts = PNGSaveOptions{};
+
         ImGui::PE::End();
     }
 
-    if (ImGui::Button("Reset options to defaults"))
-        s_opts = PNGSaveOptions{};
+    caveat_entry(png_caveat(s_opts.tf));
 
+    ctx.hdr = is_hdr_encoding(s_opts.tf);
+    ctx.records_primaries = true; //< in cICP, cHRM and any ICC profile
     return &s_opts;
 }
 
@@ -979,7 +1133,16 @@ void save_png_image(const Image &img, std::ostream &os, std::string_view filenam
     if (opts == nullptr)
         throw std::invalid_argument("PNGSaveOptions pointer is null");
 
-    save_png_image(img, os, filename, opts->gain, opts->dither, opts->interlaced, opts->data_type_index, opts->tf);
+    save_png_image(img, os, filename, opts->dither, opts->interlaced, opts->data_type_index, opts->tf);
 }
 
 #endif
+
+// Firefox 158 measured by hand; macOS 27's ImageIO by test_export_roundtrip.cpp
+Caveat png_caveat(TransferFunction tf)
+{
+    if (tf.type == TransferFunction::ITU)
+        return {Misreader_Firefox,
+                "Firefox 158 reads a BT.709 PNG with the sRGB curve, rather than BT.1886's gamma 2.4."};
+    return {};
+}

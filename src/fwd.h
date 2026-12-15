@@ -85,13 +85,13 @@ enum BlendMode_ : BlendMode
 using BackgroundMode = int;
 enum BackgroundMode_ : BackgroundMode
 {
-    BGMode_Black = 0,
-    BGMode_White,
-    BGMode_Dark_Checker,
-    BGMode_Light_Checker,
-    BGMode_Custom_Color,
+    BackgroundMode_Black = 0,
+    BackgroundMode_White,
+    BackgroundMode_Dark_Checker,
+    BackgroundMode_Light_Checker,
+    BackgroundMode_Custom_Color,
 
-    BGMode_COUNT
+    BackgroundMode_COUNT
 };
 
 using Direction = int;
@@ -132,11 +132,22 @@ inline const char *target_name(Target_ t)
 }
 
 using MouseMode = int;
+/// The tools the mouse can be in, in the order the Tools menu and the tool palette list them; see edit/tool.h.
 enum MouseMode_ : MouseMode
 {
     MouseMode_PanZoom = 0,
-    MouseMode_ColorInspector,
     MouseMode_RectangularSelection,
+    // the ones that leave the pixels alone
+    MouseMode_ColorInspector,
+    MouseMode_Ruler,
+    MouseMode_Annotate,
+    MouseMode_Eyedropper,
+    // and the ones that edit them
+    MouseMode_Brush,
+    MouseMode_CloneStamp,
+    MouseMode_Eraser,
+    MouseMode_Line,
+    MouseMode_Gradient,
 
     MouseMode_COUNT
 };

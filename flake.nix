@@ -14,6 +14,13 @@
         pkgs = import nixpkgs { inherit system; };
 
         emscripten = pkgs.emscripten;
+        sokolShaderCompiler = import ./nix/sokol-shdc.nix { inherit pkgs; };
+        # Emscripten 5.0.7 downloads this source port on the first compile.
+        glfwPortUrl = "https://github.com/pongasoft/emscripten-glfw/releases/download/v3.4.0.20260301/emscripten-glfw3-3.4.0.20260301.zip";
+        glfwPort = pkgs.fetchurl {
+          url = glfwPortUrl;
+          hash = "sha512-V5E5NUksk3IZn8N/yINU7FkirWJ73zmJD+W3/NO1GqpX1l8FlJJWPy8nc+MRgcnz1WwFQTRF6FRnxgkgYBbtbQ==";
+        };
         # nixpkgs lays the EMSDK toolchain under share/emscripten. HDRView's CMake preset references
         # `$env{EMSDK}/cmake/Modules/Platform/Emscripten.cmake`, which resolves under this dir.
         emsdk = "${emscripten}/share/emscripten";
@@ -44,6 +51,7 @@
           pkgs.git
           pkgs.cacert
           pkgs.pkg-config
+          pkgs.perl
         ];
 
         # ── 1. The offline source cache (Fixed-Output Derivation) ─────────────────────────────────
@@ -63,11 +71,9 @@
           # FOD: network allowed, output fixed by content hash.
           outputHashMode = "recursive";
           outputHashAlgo = "sha256";
-          # The configured cache has host-specific dependency content.
-          outputHash = {
-            aarch64-linux = "sha256-PUlDugHZ+yOHIBQnPrLpsJD7vA5F5eK8rL4v8aEGf1k=";
-            x86_64-linux = "sha256-C7KVUcAW9rMU3YzvAbzfB9fGBEjdeGa5JhYL8hGN15E=";
-          }.${system};
+          # CMake uses our native shader compiler during both configure steps.
+          # The cache contains source dependencies only.
+          outputHash = "sha256-UzcGCnKrjjoyJsmMyhLoxqc/V+hpxmOqC77UPmGoz0o=";
 
           dontConfigure = true;
           dontBuild = true;
@@ -89,16 +95,6 @@
             chmod -R u+w "$TMPDIR/work"
             cd "$TMPDIR/work"
 
-            # ── Work around an UNREFERENCED-SHA git dep ─────────────────────────────────────────
-            # Tom94/libtiff is pinned to a commit that is NOT reachable from any branch (a loose
-            # object on GitHub). CMake's FetchContent git-clone does `clone <default-branch>` then
-            # `checkout <sha>`, which fails ("unable to read tree"). A direct `git fetch <sha>`
-            # retrieves it. We pre-clone it and hand it to CPM via FETCHCONTENT_SOURCE_DIR_TIFF,
-            # which CPM honors (it copies the source into its cache and skips the broken clone).
-            git clone --quiet https://github.com/Tom94/libtiff.git "$TMPDIR/tiff-src"
-            git -C "$TMPDIR/tiff-src" fetch --quiet origin b6446af165a5a4177eb9a4f6834bb948d4f89d39
-            git -C "$TMPDIR/tiff-src" checkout --quiet b6446af165a5a4177eb9a4f6834bb948d4f89d39
-
             # libjpeg-turbo is fetched at BUILD time via ExternalProject_Add (not configure, not CPM),
             # so the configure below won't pull it. Clone tag 3.1.0 now so we can serve it offline.
             git clone --quiet --branch 3.1.0 --depth 1 \
@@ -110,7 +106,8 @@
             # does not exist for the wasm target. (No build here, so the host-`strip` POST_BUILD bug
             # that the build derivation patches is never reached.)
             emcmake cmake --preset emscripten \
-              -DFETCHCONTENT_SOURCE_DIR_TIFF="$TMPDIR/tiff-src"
+              -DSOKOL_SHDC_EXECUTABLE="${sokolShaderCompiler}/bin/sokol-shdc"
+            test ! -d "$CPM_SOURCE_CACHE/sokol_tools_bin"
 
             # Fetch the one networked emscripten PORT the link needs: SDL2 (hello_imgui uses
             # -sUSE_SDL=2). The bundled cache lacks it and the offline build has no network. We grab
@@ -140,7 +137,6 @@
             # (b) the plain-FetchContent / ExternalProject sources. CPM does NOT copy a
             #     FETCHCONTENT_SOURCE_DIR dep into its cache (it uses it in-place), and the
             #     build-time ExternalProjects never touch the configure, so capture them here.
-            cp -r "$TMPDIR/tiff-src" "$out/fc/tiff"
             cp -r "$TMPDIR/libjpeg-turbo-src" "$out/fc/libjpeg-turbo"
             for n in freetype plutovg openjph; do
               if [ -d "$TMPDIR/work/build/emscripten/_deps/$n-src" ]; then
@@ -173,7 +169,7 @@
           version = "1.0";
           src = self;
 
-          nativeBuildInputs = nativeTools ++ [ pkgs.libpng ];
+          nativeBuildInputs = nativeTools ++ [ pkgs.libpng pkgs.unzip ];
 
           configurePhase = ''
             runHook preConfigure
@@ -188,6 +184,9 @@
             mkdir -p "$EM_CACHE/ports"
             cp -r "${cpmSourceCache}/em-ports/." "$EM_CACHE/ports/"
             chmod -R u+w "$EM_CACHE/ports"
+            mkdir -p "$EM_CACHE/ports/contrib.glfw3"
+            unzip -q "${glfwPort}" -d "$EM_CACHE/ports/contrib.glfw3"
+            printf '%s\n' "${glfwPortUrl}" > "$EM_CACHE/ports/contrib.glfw3/.emscripten_url"
             export PYTHONDONTWRITEBYTECODE=1
             export SOURCE_DATE_EPOCH=1
             export HOME="$TMPDIR"
@@ -226,7 +225,6 @@
                 echo "    insteadOf = $3"
               } >> "$GIT_CONFIG_GLOBAL"
             }
-            seed_local_repo "$FC/plutosvg-svg"   v0.0.6 https://github.com/sammycage/plutosvg
             seed_local_repo "$FC/libjpeg-turbo"  3.1.0  https://github.com/libjpeg-turbo/libjpeg-turbo.git
             {
               echo "[protocol \"file\"]"
@@ -236,7 +234,7 @@
             } >> "$GIT_CONFIG_GLOBAL"
 
             cmakeFlags=(
-              -DFETCHCONTENT_SOURCE_DIR_TIFF="$FC/tiff"
+              -DSOKOL_SHDC_EXECUTABLE="${sokolShaderCompiler}/bin/sokol-shdc"
               -DFETCHCONTENT_SOURCE_DIR_FREETYPE="$FC/freetype"
               -DFETCHCONTENT_SOURCE_DIR_PLUTOVG="$FC/plutovg"
               -DFETCHCONTENT_SOURCE_DIR_OPENJPH="$FC/openjph"
@@ -245,14 +243,6 @@
             cp -r "$src" "$TMPDIR/work"
             chmod -R u+w "$TMPDIR/work"
             cd "$TMPDIR/work"
-
-            # Upstream bug for the emscripten-on-Linux target: a POST_BUILD `strip $<TARGET_FILE:HDRView>`
-            # is gated only on `UNIX AND NOT DEBUG`, but under emscripten the target file is HDRView.html
-            # (executable suffix .html/.js), which host `strip` rejects ("file format not recognized"),
-            # failing the build AFTER the wasm is already linked. Exclude emscripten from that guard.
-            substituteInPlace CMakeLists.txt \
-              --replace 'if(UNIX AND NOT IS_MULTI AND NOT ''${U_CMAKE_BUILD_TYPE} MATCHES DEBUG)' \
-                        'if(UNIX AND NOT EMSCRIPTEN AND NOT IS_MULTI AND NOT ''${U_CMAKE_BUILD_TYPE} MATCHES DEBUG)'
 
             emcmake cmake --preset emscripten "''${cmakeFlags[@]}"
 
