@@ -1,6 +1,7 @@
 #include "icc.h"
 #include "colorspace.h"
 #include "smallthreadpool.h"
+#include <cstdio>
 #include <spdlog/spdlog.h>
 #include <vector>
 
@@ -8,6 +9,44 @@ using std::string;
 using std::string_view;
 using std::vector;
 using namespace stp;
+
+namespace
+{
+
+// Reads the four code points of an ICC `cicp` tag (ICC.1:2022, 9.2.16) out of a profile's bytes, leaving
+// `quad` untouched when the profile has no such tag. The tag table is walked directly since LCMS only
+// gained cmsSigcicpTag in 2.14.
+void parse_icc_cicp_tag(const uint8_t *data, size_t size, std::array<int, 4> &quad)
+{
+    // Header is 128 bytes, followed by a 4-byte tag count and that many 12-byte tag table entries.
+    if (!data || size < 132)
+        return;
+
+    auto be32 = [data](size_t o)
+    { return (uint32_t)data[o] << 24 | (uint32_t)data[o + 1] << 16 | (uint32_t)data[o + 2] << 8 | data[o + 3]; };
+
+    const uint64_t tag_count = be32(128);
+    if (132 + tag_count * 12 > size)
+        return;
+
+    for (uint64_t t = 0; t < tag_count; ++t)
+    {
+        const size_t   entry  = 132 + (size_t)t * 12;
+        const uint64_t offset = be32(entry + 4), tag_size = be32(entry + 8);
+
+        // the tag repeats its type signature in its first four bytes, then four reserved bytes, then the
+        // four code points: twelve in all, and the smallest a well-formed tag can be
+        if (be32(entry) != 0x63696370u || tag_size < 12 || offset + tag_size > size)
+            continue;
+        if (be32((size_t)offset) != 0x63696370u)
+            continue;
+
+        for (int i = 0; i < 4; ++i) quad[i] = data[(size_t)offset + 8 + i];
+        return;
+    }
+}
+
+} // namespace
 
 #if HDRVIEW_ENABLE_LCMS2
 #include <lcms2.h>
@@ -75,7 +114,7 @@ ICCProfile::ICCProfile(const uint8_t *icc_profile, size_t icc_profile_size) :
     m_profile(cmsOpenProfileFromMemTHR(CmsContext::thread_local_instance().get(), (const void *)icc_profile,
                                        (cmsUInt32Number)icc_profile_size))
 {
-    // empty
+    parse_icc_cicp_tag(icc_profile, icc_profile_size, m_cicp);
 }
 
 ICCProfile::~ICCProfile()
@@ -117,10 +156,144 @@ ICCProfile ICCProfile::linear_Gray(const float2 &whitepoint)
     return ICCProfile{cmsCreateGrayProfileTHR(CmsContext::thread_local_instance().get(), &wp, linear_curve.get())};
 }
 
+namespace
+{
+
+/// The ICC tone curve for \p tf, or none for one ICC cannot express.
+ToneCurve tone_curve(const TransferFunction &tf)
+{
+    auto ctx = CmsContext::thread_local_instance().get();
+    switch (tf.type)
+    {
+    case TransferFunction::Linear: return ToneCurve{cmsBuildGamma(ctx, 1.0)};
+    case TransferFunction::Gamma: return ToneCurve{cmsBuildGamma(ctx, tf.gamma)};
+    case TransferFunction::sRGB:
+    {
+        // ICC parametric type 4: Y = (aX + b)^g for X >= d, else cX
+        const double p[] = {2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045};
+        return ToneCurve{cmsBuildParametricToneCurve(ctx, 4, p)};
+    }
+    case TransferFunction::ITU: return ToneCurve{cmsBuildGamma(ctx, 2.4)}; // BT.1886, see EOTF_BT1886()
+    case TransferFunction::BT2100_PQ:
+    case TransferFunction::BT2100_HLG:
+    case TransferFunction::Unspecified:
+    case TransferFunction::Invalid: return nullptr;
+    default:
+    {
+        constexpr int      num = 4096;
+        std::vector<float> samples(num);
+        for (int i = 0; i < num; ++i) samples[i] = std::clamp(to_linear(float(i) / (num - 1), tf), 0.f, 1.f);
+        return ToneCurve{cmsBuildTabulatedToneCurveFloat(ctx, num, samples.data())};
+    }
+    }
+}
+
+void set_description(cmsHPROFILE profile, const std::string &text)
+{
+    cmsMLU *mlu = cmsMLUalloc(CmsContext::thread_local_instance().get(), 1);
+    if (!mlu)
+        return;
+    cmsMLUsetASCII(mlu, "en", "US", text.c_str());
+    cmsWriteTag(profile, cmsSigProfileDescriptionTag, mlu);
+    cmsMLUfree(mlu);
+}
+
+std::string description_of(const Chromaticities &chr, const TransferFunction &tf)
+{ return fmt::format("{}, {}", color_gamut_name(named_color_gamut(chr)), transfer_function_name(tf)); }
+
+} // namespace
+
+bool ICCProfile::can_describe(const TransferFunction &tf) { return tone_curve(tf) != nullptr; }
+
+namespace
+{
+
+bool is_hdr_tf(const TransferFunction &tf)
+{ return tf.type == TransferFunction::BT2100_PQ || tf.type == TransferFunction::BT2100_HLG; }
+
+/// The curve a reader that ignores a profile's cicp tag falls back on: \p tf relative to SDR white, clipped at it.
+ToneCurve hdr_fallback_curve(const TransferFunction &tf)
+{
+    constexpr int      num = 4096;
+    std::vector<float> samples(num);
+    for (int i = 0; i < num; ++i) samples[i] = std::clamp(to_linear(float(i) / (num - 1), tf), 0.f, 1.f);
+    return ToneCurve{cmsBuildTabulatedToneCurveFloat(CmsContext::thread_local_instance().get(), num, samples.data())};
+}
+
+/// The curve to build a profile for \p tf with: its own, or for PQ and HLG the fallback their cicp tag stands over.
+ToneCurve profile_curve(const TransferFunction &tf) { return is_hdr_tf(tf) ? hdr_fallback_curve(tf) : tone_curve(tf); }
+
+/// Tags \p profile, if \p tf is PQ or HLG, with the cicp code points of \p primaries and \p tf (ICC.1:2022).
+/**
+    A reader that knows the tag takes it over the profile's curves. It is written raw, since LCMS only learned the
+    tag in 2.14. Returns the code points written, as ICCProfile::cicp() reads them, or none.
+*/
+std::array<int, 4> add_cicp_tag(cmsHPROFILE profile, int primaries, const TransferFunction &tf)
+{
+    if (!is_hdr_tf(tf))
+        return {{-1, -1, -1, -1}};
+    uint8_t tag[12] = {'c', 'i', 'c', 'p'}; // the type signature, then four reserved bytes
+    tag[8]          = uint8_t(primaries < 0 ? 2 : primaries);
+    tag[9]          = uint8_t(transfer_function_to_CICP(tf));
+    tag[10]         = 0; // matrix coefficients: RGB
+    tag[11]         = 1; // full range
+    cmsSetProfileVersion(profile, 4.4);
+    cmsWriteRawTag(profile, (cmsTagSignature)0x63696370 /* 'cicp' */, tag, sizeof(tag));
+    return {{tag[8], tag[9], tag[10], tag[11]}};
+}
+
+} // namespace
+
+bool ICCProfile::can_label(const TransferFunction &tf) { return can_describe(tf) || is_hdr_tf(tf); }
+
+ICCProfile ICCProfile::RGB(const Chromaticities &chr, const TransferFunction &tf)
+{
+    const ToneCurve curve = profile_curve(tf);
+    if (!curve)
+        return ICCProfile{};
+    cmsCIExyY       whitepoint = {chr.white.x, chr.white.y, 1.0};
+    cmsCIExyYTRIPLE primaries  = {
+        {chr.red.x, chr.red.y, 1.0}, {chr.green.x, chr.green.y, 1.0}, {chr.blue.x, chr.blue.y, 1.0}};
+    cmsToneCurve *curves[3] = {curve.get(), curve.get(), curve.get()};
+    cmsHPROFILE   profile =
+        cmsCreateRGBProfileTHR(CmsContext::thread_local_instance().get(), &whitepoint, &primaries, curves);
+    if (!profile)
+        return ICCProfile{};
+    set_description(profile, description_of(chr, tf));
+    return ICCProfile{profile, add_cicp_tag(profile, chromaticities_to_CICP(chr), tf)};
+}
+
+ICCProfile ICCProfile::Gray(const float2 &whitepoint, const TransferFunction &tf)
+{
+    const ToneCurve curve = profile_curve(tf);
+    if (!curve)
+        return ICCProfile{};
+    cmsCIExyY   wp      = {whitepoint.x, whitepoint.y, 1.0};
+    cmsHPROFILE profile = cmsCreateGrayProfileTHR(CmsContext::thread_local_instance().get(), &wp, curve.get());
+    if (!profile)
+        return ICCProfile{};
+    set_description(profile, fmt::format("Gray, {}", transfer_function_name(tf)));
+    return ICCProfile{profile, add_cicp_tag(profile, 2 /* a gray image has no primaries */, tf)};
+}
+
+std::vector<uint8_t> ICCProfile::bytes() const
+{
+    cmsUInt32Number size = 0;
+    if (!m_profile || !cmsSaveProfileToMem(static_cast<cmsHPROFILE>(m_profile), nullptr, &size) || size == 0)
+        return {};
+    std::vector<uint8_t> out(size);
+    if (!cmsSaveProfileToMem(static_cast<cmsHPROFILE>(m_profile), out.data(), &size))
+        return {};
+    return out;
+}
+
 // NOTE: we can't just use cmsSigMediaWhitePointTag because its interpretation differs between ICC versions.
 // The white-point extraction logic is adapted from the UnadaptedWhitePoint function in libjxl.
 bool ICCProfile::extract_chromaticities(Chromaticities *c) const
 {
+    if (!valid())
+        return false;
+
     // This code is adapted from the IdentifyPrimaries function in libjxl
     // Copyright (c) the JPEG XL Project Authors. All rights reserved.
     //
@@ -198,6 +371,19 @@ bool ICCProfile::extract_chromaticities(Chromaticities *c) const
         // No chromatic adaptation matrix: the white point is already unadapted.
         wp_unadapted = *white_point_tag;
     }
+    else if (const auto *chad = static_cast<const cmsFloat64Number *>(chromatic_adapt_tag))
+    {
+        // the chad matrix carries the profile's own white to the PCS's D50, so inverting it carries D50
+        // back to that white, out of the profile's own data. Transforming RGB white through the profile
+        // instead does not reliably undo the adaptation even at absolute colorimetric with an adaptation
+        // state of zero: on Apple's Display P3 lcms answers (0.278, 0.296), which is no illuminant at all.
+        const float3x3 m{{(float)chad[0], (float)chad[3], (float)chad[6]},
+                         {(float)chad[1], (float)chad[4], (float)chad[7]},
+                         {(float)chad[2], (float)chad[5], (float)chad[8]}};
+        const float3   w = la::mul(la::inverse(m), float3{(float)d50->X, (float)d50->Y, (float)d50->Z});
+
+        wp_unadapted = {w.x, w.y, w.z};
+    }
     else if (xform)
     {
         const cmsFloat64Number in_white[3] = {1.0, 1.0, 1.0};
@@ -271,23 +457,24 @@ ICCProfile ICCProfile::linearized_profile(Chromaticities *c) const
     if (!valid())
         return nullptr;
 
+    // a gray profile has no colorants to extract, and its linear twin needs only a white, any of which leaves gray
+    // values unchanged in a gray-to-gray transform
     Chromaticities chr;
-    if (!extract_chromaticities(&chr))
+    const bool     have_chr = extract_chromaticities(&chr);
+    if (c && have_chr)
+        *c = chr;
+    if (is_Gray())
+        return ICCProfile::linear_Gray(have_chr ? chr.white : white_point(WhitePoint_D65));
+    if (!have_chr)
     {
         spdlog::error("Could not extract chromaticities from ICC profile.");
         return nullptr;
     }
-
-    if (c)
-        *c = chr;
-
-    if (is_Gray())
-        return ICCProfile::linear_Gray(chr.white);
-    else
-        return ICCProfile::linear_RGB(chr);
+    return ICCProfile::linear_RGB(chr);
 }
 
-bool ICCProfile::transform_pixels(float *pixels, int3 size, const ICCProfile &profile_in, const ICCProfile &profile_out)
+bool ICCProfile::transform_pixels(float *pixels, int3 size, const ICCProfile &profile_in, const ICCProfile &profile_out,
+                                  bool cmyk_is_inverted)
 {
     if (!profile_in || !profile_out)
         return false;
@@ -305,6 +492,9 @@ bool ICCProfile::transform_pixels(float *pixels, int3 size, const ICCProfile &pr
         return false;
     }
 
+    // the format has to describe the buffer's real stride, since cmsDoTransform() advances by the format's
+    // own channel count; a buffer carrying alpha needs EXTRA_SH(1), which is also what gives
+    // cmsFLAGS_COPY_ALPHA below a channel to carry across untouched
     cmsUInt32Number format_in = TYPE_GRAY_FLT, format_out = TYPE_GRAY_FLT;
     if (is_rgb)
     {
@@ -314,6 +504,14 @@ bool ICCProfile::transform_pixels(float *pixels, int3 size, const ICCProfile &pr
             format_in = format_out = TYPE_RGBA_FLT;
         else
             format_in = format_out = TYPE_GRAY_FLT;
+    }
+    else if (is_gray)
+    {
+        // TYPE_GRAY_FLT plus one extra channel, spelled out from lcms's format primitives since the
+        // TYPE_GRAYA_FLT name postdates lcms2 releases still shipping on current distributions
+        constexpr cmsUInt32Number gray_alpha_flt =
+            FLOAT_SH(1) | COLORSPACE_SH(PT_GRAY) | CHANNELS_SH(1) | BYTES_SH(4) | EXTRA_SH(1);
+        format_in = format_out = size.z == 2 ? gray_alpha_flt : TYPE_GRAY_FLT;
     }
     else if (is_cmyk)
     {
@@ -326,15 +524,17 @@ bool ICCProfile::transform_pixels(float *pixels, int3 size, const ICCProfile &pr
         }
     }
 
-    // If CMYK, lcms expects floating-point values in the range [0, 100]
+    // lcms expects CMYK in [0, 100], where 100 is full ink. Adobe's JPEGs store the inverse of that and
+    // JPEG 2000 stores it directly, and nothing in the profile says which, so the caller has to.
     if (is_cmyk)
-        for (int i = 0; i < size.x * size.y * size.z; ++i) pixels[i] = (1.0f - pixels[i]) * 100.0f;
+        for (size_t i = 0, n = (size_t)size.x * size.y * size.z; i < n; ++i)
+            pixels[i] = (cmyk_is_inverted ? 1.0f - pixels[i] : pixels[i]) * 100.0f;
 
     auto flags = (((size.z == 4 || size.z == 2) && !is_cmyk) ? cmsFLAGS_COPY_ALPHA : 0) | cmsFLAGS_HIGHRESPRECALC |
                  cmsFLAGS_NOCACHE;
     if (auto xform = Transform{cmsCreateTransformTHR(
             CmsContext::thread_local_instance().get(), profile_in.get(), format_in, profile_out.get(), format_out,
-            is_cmyk ? INTENT_PERCEPTUAL : INTENT_ABSOLUTE_COLORIMETRIC, flags)})
+            is_cmyk ? INTENT_PERCEPTUAL : INTENT_RELATIVE_COLORIMETRIC, flags)})
 
     {
         parallel_for(blocked_range<int>(0, size.x * size.y, 1024 * 1024),
@@ -354,11 +554,18 @@ bool ICCProfile::transform_pixels(float *pixels, int3 size, const ICCProfile &pr
 }
 
 bool ICCProfile::linearize_pixels(float *pixels, int3 size, bool keep_primaries, string *tf_description,
-                                  Chromaticities *c) const
+                                  Chromaticities *c, bool cmyk_is_inverted) const
 {
+    // a `cicp` tag states the profile's encoding in CICP's own terms (ICC.1:2022) and is authoritative. For
+    // HDR it is also the only part of the profile that can describe the encoding: the ICC PCS is normalized
+    // to media white, so transforming a PQ or HLG image through the profile clamps away everything above it.
+    if (auto codes = cicp(); codes.valid())
+        return codes.linearize_pixels(pixels, size, keep_primaries, tf_description, c);
+
     ICCProfile profile_out = nullptr;
-    // create the output profile and store either the input or output primaries in c
-    if (keep_primaries)
+    // create the output profile and store either the input or output primaries in c. CMYK has no primaries
+    // of its own to keep, and transform_pixels() needs an RGB output profile to recognize the conversion.
+    if (keep_primaries && !is_CMYK())
         profile_out = linearized_profile(c);
     else
     {
@@ -367,7 +574,7 @@ bool ICCProfile::linearize_pixels(float *pixels, int3 size, bool keep_primaries,
             *c = Chromaticities();
     }
 
-    if (transform_pixels(pixels, size, *this, profile_out))
+    if (transform_pixels(pixels, size, *this, profile_out, cmyk_is_inverted))
     {
         if (tf_description)
             *tf_description = description();
@@ -377,50 +584,52 @@ bool ICCProfile::linearize_pixels(float *pixels, int3 size, bool keep_primaries,
     return false;
 }
 
-std::vector<uint8_t> ICCProfile::dump_to_memory() const
-{
-    if (!valid())
-        return {};
-
-    std::vector<uint8_t> data;
-    cmsUInt32Number      size;
-    cmsSaveProfileToMem(get(), nullptr, &size);
-    data.resize(size);
-    if (cmsSaveProfileToMem(get(), reinterpret_cast<void *>(data.data()), &size))
-        return data;
-
-    return {};
-}
-
 #else
 
 // Stubs for builds without LCMS2 which just return failure for operations that require LCMS functionality.
 
-ICCProfile::ICCProfile(const uint8_t * /*icc_profile*/, size_t /*icc_profile_size*/) : m_profile(nullptr) {}
+ICCProfile::ICCProfile(const uint8_t *icc_profile, size_t icc_profile_size) : m_profile(nullptr)
+{
+    parse_icc_cicp_tag(icc_profile, icc_profile_size, m_cicp);
+}
 ICCProfile::~ICCProfile() {}
-ICCProfile           ICCProfile::linear_RGB(const Chromaticities           &/*chr*/) { return ICCProfile(nullptr); }
-ICCProfile           ICCProfile::linear_Gray(const float2           &/*whitepoint*/) { return ICCProfile(nullptr); }
-ICCProfile           ICCProfile::linearized_profile(Chromaticities           */*c*/) const { return ICCProfile(nullptr); }
-int                  ICCProfile::lcms_version() { return 0; }
-std::string          ICCProfile::description() const { return std::string(); }
-bool                 ICCProfile::extract_chromaticities(Chromaticities                 */*c*/) const { return false; }
-std::vector<uint8_t> ICCProfile::dump_to_memory() const { return {}; }
-bool                 ICCProfile::is_CMYK() const { return false; }
-bool                 ICCProfile::is_RGB() const { return false; }
-bool                 ICCProfile::is_Gray() const { return false; }
+ICCProfile  ICCProfile::linear_RGB(const Chromaticities  &/*chr*/) { return ICCProfile(nullptr); }
+ICCProfile  ICCProfile::linear_Gray(const float2  &/*whitepoint*/) { return ICCProfile(nullptr); }
+ICCProfile           ICCProfile::RGB(const Chromaticities &, const TransferFunction &) { return ICCProfile(nullptr); }
+ICCProfile           ICCProfile::Gray(const float2 &, const TransferFunction &) { return ICCProfile(nullptr); }
+bool                 ICCProfile::can_describe(const TransferFunction &) { return false; }
+bool                 ICCProfile::can_label(const TransferFunction &) { return false; }
+std::vector<uint8_t> ICCProfile::bytes() const { return {}; }
+ICCProfile  ICCProfile::linearized_profile(Chromaticities  */*c*/) const { return ICCProfile(nullptr); }
+int         ICCProfile::lcms_version() { return 0; }
+std::string ICCProfile::description() const { return std::string(); }
+bool        ICCProfile::extract_chromaticities(Chromaticities        */*c*/) const { return false; }
+bool        ICCProfile::is_CMYK() const { return false; }
+bool        ICCProfile::is_RGB() const { return false; }
+bool        ICCProfile::is_Gray() const { return false; }
 
 bool ICCProfile::transform_pixels(float * /*pixels*/, int3 /*size*/, const ICCProfile & /*profile_in*/,
-                                  const ICCProfile & /*profile_out*/)
+                                  const ICCProfile & /*profile_out*/, bool /*cmyk_is_inverted*/)
 {
     return false;
 }
 bool ICCProfile::linearize_pixels(float * /*pixels*/, int3 /*size*/, bool /*keep_primaries*/,
-                                  std::string * /*tf_description*/, Chromaticities * /*c*/) const
+                                  std::string * /*tf_description*/, Chromaticities * /*c*/,
+                                  bool /*cmyk_is_inverted*/) const
 {
     return false;
 }
 
 #endif // HDRVIEW_ENABLE_LCMS2
+
+CICPProfile ICCProfile::cicp() const { return CICPProfile{m_cicp}; }
+
+CICPProfile icc_cicp_tag(const uint8_t *icc_profile, size_t icc_profile_size)
+{
+    std::array<int, 4> quad{{-1, -1, -1, -1}};
+    parse_icc_cicp_tag(icc_profile, icc_profile_size, quad);
+    return CICPProfile{quad};
+}
 
 // --- CICPProfile implementation -------------------------------------------------
 
@@ -581,6 +790,7 @@ const char *CICPProfile::cp_short_name() const
     {
     case 0: return "Reserved";
     case 1: return "BT709";
+    case 2: return "Unspecified";
     case 4: return "BT470M";
     case 5: return "BT470BG";
     case 6: return "BT601/525";
@@ -652,6 +862,29 @@ const char *CICPProfile::mc_short_name() const
     }
 }
 
+std::array<CICPProfile::Field, 4> CICPProfile::fields() const
+{
+    // the primaries by their gamut's name where H.273 gives them one, else by its own short name: code 2, unspecified,
+    // stands in for BT.709's primaries, which would be named in its place
+    std::string primaries = cp() != 2 && chromaticities_from_CICP(cp()).valid() ? cp_long_name() : cp_short_name();
+    return {{{"Color primaries", cp(), std::move(primaries)},
+             {"Transfer characteristics", tc(), tc_long_name()},
+             {"Matrix coefficients", mc(), mc_long_name()},
+             {"Video range", fr(), r_long_name()}}};
+}
+
+std::optional<CICPProfile> CICPProfile::from_name(std::string_view name)
+{
+    const auto at = name.rfind("CICP ");
+    if (at == std::string_view::npos)
+        return std::nullopt;
+    const std::string  codes{name.substr(at + 5)};
+    std::array<int, 4> quad{{-1, -1, -1, -1}};
+    if (std::sscanf(codes.c_str(), "%d-%d-%d-%d", &quad[0], &quad[1], &quad[2], &quad[3]) != 4)
+        return std::nullopt;
+    return CICPProfile{quad};
+}
+
 std::string CICPProfile::short_name() const
 {
     auto   p       = cp();
@@ -715,8 +948,6 @@ std::string CICPProfile::short_name() const
     }
     else
         return fmt::format("Unusual/historical{}", details);
-
-    return fmt::format("CICP ({} {} {} {})", cp_short_name(), tc_short_name(), mc_short_name(), r_short_name());
 }
 
 CICPProfile CICPProfile::from_gamut_and_transfer(ColorGamut_ gamut, TransferFunction tf, int matrix_coeffs,

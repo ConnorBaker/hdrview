@@ -5,8 +5,12 @@
 
 #include "fwd.h"
 #include "traits.h"
+#include <cstring>
+#include <initializer_list>
 #include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 class RenderPass;
 class Texture;
@@ -48,8 +52,7 @@ public:
     /**
         Returns a text string with the source (or precompiled binary) of a shader found in the app's assets directory.
 
-        We assume Metal shaders use `.metallib` for binary, and `.metal` for source, and GLSL(ES) shader sources use one
-        of a handful of common extensions like `.glsl` or `.fs` (see \ref shader.cpp for details).
+        We assume Metal shaders use `.metallib` for binary and `.metal` for source, and GLSL(ES) sources use `.glsl`.
 
         \param [in] basename
             The base filename (without extension) relative to the app's assets directory
@@ -57,16 +60,6 @@ public:
             A text string containing the shader.
     */
     static std::string from_asset(std::string_view basename);
-
-    /**
-        Prepend the files in \ref include_files to the top of \ref shader_string
-
-        \param [] shader_string
-        \param [] include_files
-        \return
-    */
-    static std::string prepend_includes(std::string_view                     shader_string,
-                                        const std::vector<std::string_view> &include_files);
 
     /**
         Initialize the shader using the source files (read from the assets directory).
@@ -82,9 +75,23 @@ public:
 
         \param fs_filename
             Filename of the fragment shader source code.
+
+        \param background
+            Leave the build to the driver's own threads where it has them (see builds_in_background()), returning
+            before the shader is built. It may then not be used until ready() says it can.
     */
     Shader(RenderPass *render_pass, const std::string &name, const std::string &vs_source, const std::string &fs_source,
-           BlendMode blend_mode = BlendMode::None);
+           BlendMode blend_mode = BlendMode::None, bool background = false);
+
+    /// Whether the graphics backend can build a shader in the background, which this turns on the first time it asks.
+    static bool builds_in_background();
+
+    /// Whether the shader is built and can be used, which a background build is once the driver has finished it.
+    /**
+        Until then this only asks the driver, without waiting. The call that finds the build done checks it, and
+        throws if it failed, as the constructor of a shader built at once does.
+    */
+    bool ready();
 
     /// Release all resources
     virtual ~Shader();
@@ -97,6 +104,16 @@ public:
 
     /// Return the blending mode of this shader
     BlendMode blend_mode() const { return m_blend_mode; }
+
+    /// Whether the compiled shader has an argument named \p name, which a compiler may drop when nothing reads it.
+    bool has_argument(const std::string &name) const
+    {
+#if defined(HELLOIMGUI_HAS_METAL)
+        if (m_metal_struct_members.count(name) != 0)
+            return true;
+#endif
+        return m_buffers.count(name) != 0;
+    }
 
     /**
         Upload a buffer (e.g. vertex positions) that will be associated with a named shader parameter.
@@ -278,11 +295,20 @@ protected:
 
 #if defined(HELLOIMGUI_HAS_OPENGL)
     uint32_t m_shader_handle = 0;
+    // a background build's stages and sources, kept until ready() checks the build
+    uint32_t    m_pending_shaders[2] = {0, 0};
+    std::string m_pending_sources[2];
+    void        finish_build();
 #if defined(HELLOIMGUI_USE_GLAD)
     uint32_t m_vertex_array_handle = 0;
     bool     m_uses_point_size     = false;
 #endif
 #elif defined(HELLOIMGUI_HAS_METAL)
     void *m_pipeline_state = nullptr;
+    // sokol-shdc compiles a named uniform block to a single Metal `constant fs_params& fsp [[buffer(N)]]`
+    // argument, not one per member. Maps a dotted "block.member" name to the block's name (an entry in
+    // m_buffers, pre-sized to the whole struct) and the member's byte offset, so set_buffer() can memcpy
+    // into that offset. GL needs no equivalent, since dotted names resolve via glGetUniformLocation().
+    std::unordered_map<std::string, std::pair<std::string, size_t>> m_metal_struct_members;
 #endif
 };

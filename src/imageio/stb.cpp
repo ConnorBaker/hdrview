@@ -7,6 +7,9 @@
 #include "stb.h"
 #include "colorspace.h"
 #include "image.h"
+#include "imageio/alpha.h"
+#include "imageio/image_loader.h"
+#include "save_options.h"
 #include "timer.h"
 #include <cstdint>
 #include <cstring>
@@ -14,9 +17,7 @@
 #include <spdlog/fmt/fmt.h>
 #include <stdexcept>
 
-#include "app.h"
 
-#include "fonts.h"
 #include "icc.h"
 #include "imgui.h"
 #include "imgui_ext.h"
@@ -39,6 +40,10 @@
 // #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_FAILURE_USERMSG
+// stb_image allocates from the dimensions in the header before validating anything else, so a tiny file
+// declaring a huge canvas (a GIF claiming 19789x19789, say) costs gigabytes. stb's own limit defaults to
+// 1<<24 per axis; bring it down to something an image can plausibly be.
+#define STBI_MAX_DIMENSIONS 65536
 #include "stb_image.h"
 #undef STB_IMAGE_IMPLEMENTATION
 // #undef STB_IMAGE_STATIC
@@ -47,6 +52,12 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 #undef STB_IMAGE_WRITE_IMPLEMENTATION
+
+// Compiled here beside the other stb implementations, since it has to land in one translation unit; its
+// user is Image::resample(), not any loader.
+#define STB_IMAGE_RESIZE_IMPLEMENTATION
+#include "stb_image_resize2.h"
+#undef STB_IMAGE_RESIZE_IMPLEMENTATION
 // #undef STB_IMAGE_WRITE_STATIC
 
 #if defined(__clang__)
@@ -61,14 +72,12 @@ using namespace std;
 
 struct STBSaveOptions
 {
-    float            gain    = 1.f;
-    TransferFunction tf      = TransferFunction::sRGB;
-    bool             dither  = true; // only used for LDR formats
-    int              quality = 95;   // only used for jpg
+    bool dither  = true; // only used for LDR formats
+    int  quality = 95;   // only used for jpg
 };
 
 static STBSaveOptions s_opts{};
-static STBSaveOptions s_hdr_opts{1.f, {TransferFunction::Linear, 1.f}, false, 95};
+static STBSaveOptions s_hdr_opts{false, 95};
 
 static const stbi_io_callbacks stbi_callbacks = {
     // read
@@ -150,6 +159,16 @@ vector<ImagePtr> load_stb_image(istream &is, const string_view filename, const I
     is.clear();
     is.seekg(0);
 
+    // stbi_info only reads the header, so vet the declared dimensions before stb allocates for them;
+    // STBI_MAX_DIMENSIONS caps each axis on its own, leaving room for hundreds of megapixels
+    {
+        int info_w = 0, info_h = 0, info_n = 0;
+        if (stbi_info_from_callbacks(&stbi_callbacks, &is, &info_w, &info_h, &info_n))
+            check_image_dimensions(info_w, info_h, "stb_image");
+        is.clear();
+        is.seekg(0);
+    }
+
     using DataBuffer = std::unique_ptr<void, void (*)(void *)>;
     DataBuffer data{nullptr, stbi_image_free};
 
@@ -202,7 +221,7 @@ vector<ImagePtr> load_stb_image(istream &is, const string_view filename, const I
             auto &header = j["header"];
 
             header["Color mode"] = {{"value", psd_metadata.color_mode},
-                                    {"string", PSDMetadata::color_mode_names[psd_metadata.color_mode]},
+                                    {"string", PSDMetadata::color_mode_name(psd_metadata.color_mode)},
                                     {"type", "enum"}};
             if (psd_metadata.is_copyright != uint8_t(-1))
                 header["Copyright flag"] = {{"value", (bool)psd_metadata.is_copyright},
@@ -269,9 +288,11 @@ vector<ImagePtr> load_stb_image(istream &is, const string_view filename, const I
     {
         auto &image = images[frame];
 
-        image             = make_shared<Image>(size.xy(), size.z);
-        image->filename   = filename;
-        image->alpha_type = size.z > 3 || size.z == 2 ? AlphaType_Straight : AlphaType_None;
+        image           = make_shared<Image>(size.xy(), size.z);
+        image->filename = filename;
+        // none of the stb-decoded formats carries an alpha-kind signal; all specify unassociated
+        image->set_transparency(size.z > 3 || size.z == 2 ? TransparencyType_Straight : TransparencyType_None,
+                                transparency_override_of(opts));
         if (size.w > 1)
             image->partname = fmt::format("frame {:04}", frame);
         image->metadata["loader"] = fmt::format("stb_image ({})", j["format"].get<string>());
@@ -282,6 +303,9 @@ vector<ImagePtr> load_stb_image(istream &is, const string_view filename, const I
             image->metadata["pixel format"] = fmt::format("{}-bit ({} bpc)", 16 * size.z, 16);
         else
             image->metadata["pixel format"] = fmt::format("{} bbp", 8);
+
+        // RGBE decodes to floating point, so like any float source it has no quantization lattice
+        image->set_bits_per_sample(is_hdr ? 0 : (is_16_bit ? 16 : 8));
 
         if (j.contains("header"))
             image->metadata["header"] = j["header"];
@@ -304,32 +328,36 @@ vector<ImagePtr> load_stb_image(istream &is, const string_view filename, const I
         }
 
         // first convert+copy to float channels
-        std::vector<float> float_pixels(size.x * size.y * size.z);
+        const size_t       num_samples = (size_t)size.x * size.y * size.z;
+        std::vector<float> float_pixels(num_samples);
         if (is_hdr)
         {
-            memcpy(float_pixels.data(), data_ptr, size.x * size.y * size.z * sizeof(float));
-
-            data_ptr = (float *)data_ptr + size.x * size.y * size.z;
+            memcpy(float_pixels.data(), data_ptr, num_samples * sizeof(float));
+            data_ptr = (float *)data_ptr + num_samples;
         }
         else if (is_16_bit)
         {
             for (size_t i = 0; i < float_pixels.size(); ++i)
                 float_pixels[i] = dequantize_full(reinterpret_cast<const uint16_t *>(data_ptr)[i]);
 
-            data_ptr = (uint16_t *)data_ptr + size.x * size.y * size.z;
+            data_ptr = (uint16_t *)data_ptr + num_samples;
         }
         else
         {
             for (size_t i = 0; i < float_pixels.size(); ++i)
                 float_pixels[i] = dequantize_full(reinterpret_cast<const uint8_t *>(data_ptr)[i]);
 
-            data_ptr = (uint8_t *)data_ptr + size.x * size.y * size.z;
+            data_ptr = (uint8_t *)data_ptr + num_samples;
         }
 
         if (!psd_metadata.icc_profile.empty())
             image->icc_data = psd_metadata.icc_profile;
 
         string profile_desc = color_profile_name(cg, tf);
+
+        // inverting the transfer function does not commute with multiplication by alpha; see alpha.h
+        unpremultiply_before_transfer(float_pixels.data(), size.xyz(), image->transparency);
+
         if (opts.override_profile)
         {
             Chromaticities c;
@@ -362,6 +390,8 @@ vector<ImagePtr> load_stb_image(istream &is, const string_view filename, const I
                 spdlog::info("Image is already in linear color space.");
         }
 
+        repremultiply_after_transfer(float_pixels.data(), size.xyz(), image->transparency);
+
         image->metadata["color profile"] = profile_desc;
 
         for (int c = 0; c < size.z; ++c)
@@ -373,12 +403,15 @@ vector<ImagePtr> load_stb_image(istream &is, const string_view filename, const I
     return images;
 }
 
-void save_stb_hdr(const Image &img, std::ostream &os, const std::string_view filename, float gain, TransferFunction tf)
+// stb's files record no transfer function, and readers take .hdr for linear and the rest for sRGB, so each
+// writer encodes with the one its readers assume
+void save_stb_hdr(const Image &img, std::ostream &os, const std::string_view filename)
 {
-    spdlog::debug("Saving stb HDR with gain {}, tf {}, gamma {}.", gain, (int)tf.type, tf.gamma);
+    const TransferFunction tf = TransferFunction::Linear;
+    spdlog::debug("Saving stb HDR.");
     Timer timer;
     int   w = 0, h = 0, n = 0;
-    auto  pixels = img.as_interleaved<float>(&w, &h, &n, gain, tf, false);
+    auto  pixels = img.as_interleaved<float>(&w, &h, &n, tf, false);
     if (stbi_write_hdr_to_func(ostream_write_func, &os, w, h, n, pixels.get()) == 0)
         throw std::runtime_error("Failed to write HDR image via stb.");
     spdlog::info("Saved HDR image via stb to '{}' in {} seconds.", filename, (timer.elapsed() / 1000.f));
@@ -388,17 +421,16 @@ void save_stb_hdr(const Image &img, std::ostream &os, const std::string_view fil
 {
     if (!opts)
         throw std::invalid_argument("STBSaveOptions pointer is null.");
-    save_stb_hdr(img, os, filename, opts->gain, opts->tf);
+    save_stb_hdr(img, os, filename);
 }
 
-void save_stb_jpg(const Image &img, std::ostream &os, const std::string_view filename, float gain, TransferFunction tf,
-                  bool dither, float quality)
+void save_stb_jpg(const Image &img, std::ostream &os, const std::string_view filename, bool dither, float quality)
 {
-    spdlog::debug("Saving stb JPG with gain {}, tf {}, gamma {}, dither {}, quality {}.", gain, (int)tf.type, tf.gamma,
-                  dither ? "true" : "false", quality);
+    const TransferFunction tf = TransferFunction::sRGB;
+    spdlog::debug("Saving stb JPG with dither {}, quality {}.", dither ? "true" : "false", quality);
     Timer timer;
     int   w = 0, h = 0, n = 0;
-    auto  pixels = img.as_interleaved<uint8_t>(&w, &h, &n, gain, tf, dither);
+    auto  pixels = img.as_interleaved<uint8_t>(&w, &h, &n, tf, dither);
     if (stbi_write_jpg_to_func(ostream_write_func, &os, w, h, n, pixels.get(), std::clamp(int(quality), 1, 100)) == 0)
         throw std::runtime_error("Failed to write JPG image via stb.");
     spdlog::info("Saved JPG image via stb to '{}' in {} seconds.", filename, (timer.elapsed() / 1000.f));
@@ -408,17 +440,16 @@ void save_stb_jpg(const Image &img, std::ostream &os, const std::string_view fil
 {
     if (!opts)
         throw std::invalid_argument("STBSaveOptions pointer is null.");
-    save_stb_jpg(img, os, filename, opts->gain, opts->tf, opts->dither, float(opts->quality));
+    save_stb_jpg(img, os, filename, opts->dither, float(opts->quality));
 }
 
-void save_stb_tga(const Image &img, std::ostream &os, const std::string_view filename, float gain, TransferFunction tf,
-                  bool dither)
+void save_stb_tga(const Image &img, std::ostream &os, const std::string_view filename, bool dither)
 {
-    spdlog::debug("Saving stb TGA with gain {}, tf {}, gamma {}, dither {}.", gain, (int)tf.type, tf.gamma,
-                  dither ? "true" : "false");
+    const TransferFunction tf = TransferFunction::sRGB;
+    spdlog::debug("Saving stb TGA with dither {}.", dither ? "true" : "false");
     Timer timer;
     int   w = 0, h = 0, n = 0;
-    auto  pixels = img.as_interleaved<uint8_t>(&w, &h, &n, gain, tf, dither);
+    auto  pixels = img.as_interleaved<uint8_t>(&w, &h, &n, tf, dither);
     if (stbi_write_tga_to_func(ostream_write_func, &os, w, h, n, pixels.get()) == 0)
         throw std::runtime_error("Failed to write TGA image via stb.");
     spdlog::info("Saved TGA image via stb to '{}' in {} seconds.", filename, (timer.elapsed() / 1000.f));
@@ -428,17 +459,16 @@ void save_stb_tga(const Image &img, std::ostream &os, const std::string_view fil
 {
     if (!opts)
         throw std::invalid_argument("STBSaveOptions pointer is null.");
-    save_stb_tga(img, os, filename, opts->gain, opts->tf, opts->dither);
+    save_stb_tga(img, os, filename, opts->dither);
 }
 
-void save_stb_bmp(const Image &img, std::ostream &os, const std::string_view filename, float gain, TransferFunction tf,
-                  bool dither)
+void save_stb_bmp(const Image &img, std::ostream &os, const std::string_view filename, bool dither)
 {
-    spdlog::debug("Saving stb BMP with gain {}, tf {}, gamma {}, dither {}.", gain, (int)tf.type, tf.gamma,
-                  dither ? "true" : "false");
+    const TransferFunction tf = TransferFunction::sRGB;
+    spdlog::debug("Saving stb BMP with dither {}.", dither ? "true" : "false");
     Timer timer;
     int   w = 0, h = 0, n = 0;
-    auto  pixels = img.as_interleaved<uint8_t>(&w, &h, &n, gain, tf, dither);
+    auto  pixels = img.as_interleaved<uint8_t>(&w, &h, &n, tf, dither);
     if (stbi_write_bmp_to_func(ostream_write_func, &os, w, h, n, pixels.get()) == 0)
         throw std::runtime_error("Failed to write BMP image via stb.");
     spdlog::info("Saved BMP image via stb to '{}' in {} seconds.", filename, (timer.elapsed() / 1000.f));
@@ -448,17 +478,16 @@ void save_stb_bmp(const Image &img, std::ostream &os, const std::string_view fil
 {
     if (!opts)
         throw std::invalid_argument("STBSaveOptions pointer is null.");
-    save_stb_bmp(img, os, filename, opts->gain, opts->tf, opts->dither);
+    save_stb_bmp(img, os, filename, opts->dither);
 }
 
-void save_stb_png(const Image &img, std::ostream &os, const std::string_view filename, float gain, TransferFunction tf,
-                  bool dither)
+void save_stb_png(const Image &img, std::ostream &os, const std::string_view filename, bool dither)
 {
-    spdlog::debug("Saving stb PNG with gain {}, tf {}, gamma {}, dither {}.", gain, (int)tf.type, tf.gamma,
-                  dither ? "true" : "false");
+    const TransferFunction tf = TransferFunction::sRGB;
+    spdlog::debug("Saving stb PNG with dither {}.", dither ? "true" : "false");
     Timer timer;
     int   w = 0, h = 0, n = 0;
-    auto  pixels = img.as_interleaved<uint8_t>(&w, &h, &n, gain, tf, dither);
+    auto  pixels = img.as_interleaved<uint8_t>(&w, &h, &n, tf, dither);
     if (stbi_write_png_to_func(ostream_write_func, &os, w, h, n, pixels.get(), 0) == 0)
         throw std::runtime_error("Failed to write PNG image via stb.");
     spdlog::info("Saved PNG image via stb to '{}' in {} seconds.", filename, (timer.elapsed() / 1000.f));
@@ -468,10 +497,10 @@ void save_stb_png(const Image &img, std::ostream &os, const std::string_view fil
 {
     if (!opts)
         throw std::invalid_argument("STBSaveOptions pointer is null.");
-    save_stb_png(img, os, filename, opts->gain, opts->tf, opts->dither);
+    save_stb_png(img, os, filename, opts->dither);
 }
 
-// void save_stb_image(const Image &img, ostream &os, const string_view filename, float gain, bool sRGB, bool dither)
+// void save_stb_image(const Image &img, ostream &os, const string_view filename, bool sRGB, bool dither)
 // {
 //     Timer  timer;
 //     string extension = to_lower(get_extension(filename));
@@ -479,87 +508,49 @@ void save_stb_png(const Image &img, std::ostream &os, const std::string_view fil
 //     if (extension == ".hdr")
 //         save_stb_hdr(img, os, filename);
 //     else if (extension == ".jpg" || extension == ".jpeg")
-//         save_stb_jpg(img, os, filename, gain, sRGB, dither, 100.0f);
+//         save_stb_jpg(img, os, filename, sRGB, dither, 100.0f);
 //     else if (extension == ".png")
-//         save_stb_png(img, os, filename, gain, sRGB, dither);
+//         save_stb_png(img, os, filename, sRGB, dither);
 //     else if (extension == ".bmp")
-//         save_stb_bmp(img, os, filename, gain, sRGB, dither);
+//         save_stb_bmp(img, os, filename, sRGB, dither);
 //     else if (extension == ".tga")
-//         save_stb_tga(img, os, filename, gain, sRGB, dither);
+//         save_stb_tga(img, os, filename, sRGB, dither);
 //     else
 //         throw invalid_argument(fmt::format("Could not determine desired file type from extension \"{}\".",
 //         extension));
 // }
 
 // GUI parameter function
-STBSaveOptions *stb_parameters_gui(bool is_hdr, bool has_quality)
+STBSaveOptions *stb_parameters_gui(bool is_hdr, bool has_quality, SaveContext &ctx)
 {
     auto &opts = is_hdr ? s_hdr_opts : s_opts;
 
-    if (ImGui::PE::Begin("STB Save Options", ImGuiTableFlags_Resizable | ImGuiTableFlags_NoBordersInBodyUntilResize))
+    // stb writes Radiance's .hdr with nothing to choose: run-length-encoded RGBE, linear
+    if (is_hdr)
     {
-        ImGui::TableSetupColumn("one", ImGuiTableColumnFlags_None);
-        ImGui::TableSetupColumn("two", ImGuiTableColumnFlags_WidthStretch);
+        no_options_entry();
+        ctx.hdr = true;
+        return &opts;
+    }
 
-        ImGui::PE::Entry(
-            "Gain",
-            [&]
-            {
-                ImGui::BeginGroup();
-                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::IconButtonSize().x -
-                                        ImGui::GetStyle().ItemInnerSpacing.x);
-                auto changed = ImGui::SliderFloat("##Gain", &s_opts.gain, 0.1f, 10.0f);
-                ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
-                if (ImGui::IconButton(ICON_MY_EXPOSURE))
-                    s_opts.gain = exp2f(hdrview()->exposure());
-                ImGui::Tooltip("Set gain from the current viewport exposure value.");
-                ImGui::EndGroup();
-                return changed;
-            },
-            "Multiply the pixels by this value before saving.");
-
-        ImGui::PE::Entry(
-            "Transfer function",
-            [&]
-            {
-                if (ImGui::BeginCombo("##Transfer function", transfer_function_name(opts.tf).c_str()))
-                {
-                    for (int i = TransferFunction::Linear; i <= TransferFunction::DCI_P3; ++i)
-                    {
-                        bool is_selected = (opts.tf.type == (TransferFunction::Type_)i);
-                        if (ImGui::Selectable(
-                                transfer_function_name({(TransferFunction::Type_)i, opts.tf.gamma}).c_str(),
-                                is_selected))
-                            opts.tf.type = (TransferFunction::Type_)i;
-                        if (is_selected)
-                            ImGui::SetItemDefaultFocus();
-                    }
-                    ImGui::EndCombo();
-                }
-                return true;
-            },
-            "Encode the pixel values using this transfer function.\nWARNING: The STB library does not "
-            "provide a way to signal what transfer function the files were saved with. Without this "
-            "metadata, most software will assume LDR files are sRGB encoded, and .hdr files are linear.");
-
-        if (opts.tf.type == TransferFunction::Gamma)
-            ImGui::PE::Entry(
-                "Gamma", [&] { return ImGui::SliderFloat("##Gamma", &opts.tf.gamma, 0.1f, 5.f); },
-                "When using a gamma transfer function, this is the gamma value to use.");
-
-        if (!is_hdr)
-            ImGui::PE::Entry("Dither", [&] { return ImGui::Checkbox("##Dither", &opts.dither); });
+    if (begin_options_table(ctx))
+    {
+        ImGui::PE::Entry("Dither", [&] { return ImGui::Checkbox("##Dither", &opts.dither); });
 
         if (has_quality)
             ImGui::PE::Entry(
                 "Quality", [&] { return ImGui::SliderInt("##Quality", &opts.quality, 1, 100); },
                 "For JPEG images, controls the quality of the saved image (1 = worst, 100 = best).");
 
+        if (reset_entry())
+            opts = STBSaveOptions{};
+
         ImGui::PE::End();
     }
 
-    if (ImGui::Button("Reset options to defaults"))
-        opts = is_hdr ? STBSaveOptions{1.f, {TransferFunction::Linear, 1.f}, false, 95} : STBSaveOptions{};
-
+    ctx.hdr = false; //< 8-bit sRGB
     return &opts;
 }
+
+bool stb_offers_tf(TransferFunction tf, bool is_hdr)
+{ return tf.type == (is_hdr ? TransferFunction::Linear : TransferFunction::sRGB); }

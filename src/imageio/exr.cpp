@@ -7,10 +7,16 @@
 #include "exr.h"
 #include "colorspace.h"
 #include "common.h" // for lerp, mod, clamp, getExtension
-#include "exr_std_streams.h"
+#include "exr_save_options.h"
+#include "exr_streams.h"
 #include "image.h"
+#include "imageio/alpha.h"
+#include "imageio/hdr_metadata.h"
+#include "imageio/image_loader.h"
 #include "imgui.h"
 #include "imgui_ext.h"
+#include "save_options.h"
+#include "streams.h"
 #include "timer.h"
 #include <ImfBoxAttribute.h>
 #include <ImfChannelList.h>
@@ -35,13 +41,13 @@
 #include <ImfStandardAttributes.h>
 #include <ImfStringAttribute.h>
 #include <ImfStringVectorAttribute.h>
-#include <ImfTestFile.h> // for isOpenExrFile
 #include <ImfTileDescriptionAttribute.h>
 #include <ImfTiledOutputFile.h>
 #include <ImfTimeCodeAttribute.h>
 #include <ImfVecAttribute.h>
 #include <ImfVersion.h>
 #include <hello_imgui/dpi_aware.h>
+#include <optional>
 #include <sstream>
 #include <stdexcept> // for runtime_error, out_of_range
 
@@ -303,7 +309,6 @@ json attribute_to_json(const Imf::Attribute &a)
     }
     if (const auto *ta = dynamic_cast<const Imf::RationalAttribute *>(&a))
     {
-        j["value"]["numerator"]   = ta->value().n / ta->value().d;
         j["value"]["numerator"]   = ta->value().n;
         j["value"]["denominator"] = ta->value().d;
         j["string"] = fmt::format("{}/{} ({})", ta->value().n, ta->value().d, static_cast<double>(ta->value()));
@@ -389,33 +394,64 @@ json exr_header_to_json(const Imf::Header &header)
     return j;
 }
 
-} // namespace
-
-struct EXRSaveOptions
+/// The pixel format of channels of \p types, counted by type, the most common first.
+/**
+    For example "4 channels x 16-bit float + 1 x 32-bit float". A count, not the total bits other formats report,
+    since an EXR holds any number of channels.
+*/
+string exr_pixel_format(const vector<Imf::PixelType> &types)
 {
-    std::vector<bool> group_enabled;                      // size = img.groups.size()
-    int               pixel_type  = 1;                    // 0 = Imf::FLOAT, 1 = Imf::HALF
-    Imf::Compression  compression = Imf::PIZ_COMPRESSION; // Default compression
-    bool              tiled       = false;
-    int               tile_width  = 64;
-    int               tile_height = 64;
-    float             dwa_quality = 45.0f; // Only for DWAA/DWAB
-};
+    const pair<Imf::PixelType, const char *> names[] = {
+        {Imf::HALF, "16-bit float"}, {Imf::FLOAT, "32-bit float"}, {Imf::UINT, "32-bit uint"}};
+    vector<pair<int, const char *>> counts;
+    for (const auto &[type, name] : names)
+        if (const int n = int(std::count(types.begin(), types.end(), type)))
+            counts.push_back({n, name});
+    std::stable_sort(counts.begin(), counts.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+
+    string format;
+    for (const auto &[n, name] : counts)
+        format += format.empty() ? fmt::format("{} channel{} x {}", n, n == 1 ? "" : "s", name)
+                                 : fmt::format(" + {} x {}", n, name);
+    return format;
+}
+
+} // namespace
 
 static EXRSaveOptions s_opts{};
 
-bool is_exr_image(istream &is_, string_view filename) noexcept
+EXRSaveOptions exr_default_save_options(const Image &img)
 {
-    auto is = StdIStream{is_, string(filename).c_str()};
-    return Imf::isOpenExrFile(is);
+    EXRSaveOptions opts;
+    opts.group_enabled.assign(img.groups.size(), true);
+    return opts;
 }
 
-vector<ImagePtr> load_exr_image(istream &is_, string_view filename, const ImageLoadOptions &opts)
+bool is_exr_image(istream &is, string_view filename) noexcept
+{
+    char magic[4];
+    return is.read(magic, sizeof(magic)) && Imf::isImfMagic(magic);
+}
+
+vector<ImagePtr> load_exr_image(istream &is, string_view filename, const ImageLoadOptions &opts)
 {
     ScopedMDC mdc{"IO", "EXR"};
-    auto      is = StdIStream{is_, string(filename).c_str()};
 
-    Imf::MultiPartInputFile infile{is};
+    // OpenEXR decodes chunks on many threads but reads them through one lock unless its stream supports
+    // stateless reads, which its own file reader and MemoryIStream do. So let it open a file on disk itself,
+    // and otherwise read the bytes from memory.
+    std::optional<StreamBytes>               bytes;
+    std::optional<MemoryIStream>             mem_is;
+    std::unique_ptr<Imf::MultiPartInputFile> infile_ptr;
+    if (auto file = dynamic_cast<FileIStream *>(&is))
+        infile_ptr = std::make_unique<Imf::MultiPartInputFile>(file->path().u8string().c_str());
+    else
+    {
+        bytes.emplace(is);
+        mem_is.emplace(bytes->view(), string(filename).c_str());
+        infile_ptr = std::make_unique<Imf::MultiPartInputFile>(*mem_is);
+    }
+    auto &infile = *infile_ptr;
 
     if (infile.parts() <= 0)
         throw invalid_argument{"EXR file contains no parts!"};
@@ -442,13 +478,7 @@ vector<ImagePtr> load_exr_image(istream &is_, string_view filename, const ImageL
         Imath::Box2i dataWindow    = part.header().dataWindow();
         Imath::Box2i displayWindow = part.header().displayWindow();
         int2         size          = {dataWindow.max.x - dataWindow.min.x + 1, dataWindow.max.y - dataWindow.min.y + 1};
-
-        if (size.x <= 0 || size.y <= 0)
-        {
-            spdlog::warn("EXR part {}: '{}' has zero pixels, skipping...", p,
-                         part.header().hasName() ? part.header().name() : "unnamed");
-            continue;
-        }
+        check_image_dimensions(size.x, size.y, "EXR");
 
         auto img = make_shared<Image>();
         if (auto a = part.header().findTypedAttribute<Imf::ChromaticitiesAttribute>("chromaticities"))
@@ -458,6 +488,13 @@ vector<ImagePtr> load_exr_image(istream &is_, string_view filename, const ImageL
                                    {a->value().white.x, a->value().white.y}};
         img->metadata["loader"] = "OpenEXR";
         img->metadata["header"] = exr_header_to_json(part.header());
+        // under the key every format records its white level by, in place of the generic attribute entry
+        if (Imf::hasWhiteLuminance(part.header()))
+        {
+            img->metadata["header"].erase("whiteLuminance");
+            add_white_luminance(img->metadata["header"], Imf::whiteLuminance(part.header()),
+                                "OpenEXR whiteLuminance attribute");
+        }
 
         img->metadata["header"]["version"] = {
             {"type", "version"},
@@ -485,8 +522,9 @@ vector<ImagePtr> load_exr_image(istream &is_, string_view filename, const ImageL
                                                img->display_window.min.x, img->display_window.min.y,
                                                img->display_window.max.x, img->display_window.max.y)};
 
-        Imf::FrameBuffer framebuffer;
-        bool             has_channels = false;
+        Imf::FrameBuffer       framebuffer;
+        bool                   has_channels = false;
+        vector<Imf::PixelType> types;
         for (auto c = channels.begin(); c != channels.end(); ++c)
         {
             auto name = channel_name(c);
@@ -504,6 +542,9 @@ vector<ImagePtr> load_exr_image(istream &is_, string_view filename, const ImageL
             name = c.name();
 
             img->channels.emplace_back(name, size);
+            // EXR records a pixel type per channel, so one part can mix depths; only UINT is quantized
+            img->channels.back().bits_per_sample = c.channel().type == Imf::UINT ? 32 : 0;
+            types.push_back(c.channel().type);
             framebuffer.insert(c.name(), Imf::Slice::Make(Imf::FLOAT, img->channels.back().data(), dataWindow, 0, 0,
                                                           c.channel().xSampling, c.channel().ySampling));
         }
@@ -514,6 +555,15 @@ vector<ImagePtr> load_exr_image(istream &is_, string_view filename, const ImageL
                           part.header().hasName() ? part.header().name() : "unnamed", opts.channel_selector);
             continue;
         }
+        img->metadata["pixel format"] = exr_pixel_format(types);
+
+        for (const auto &c : img->channels)
+            if (auto tail = Channel::tail(c.name); tail == "A" || tail == "a")
+            {
+                // OpenEXR's spec makes alpha associated, and its samples are linear
+                img->set_transparency(TransparencyType_PremultipliedLinear, transparency_override_of(opts));
+                break;
+            }
 
         part.setFrameBuffer(framebuffer);
         part.readPixels(dataWindow.min.y, dataWindow.max.y);
@@ -548,8 +598,13 @@ void save_exr_image(const Image &img, ostream &os_, string_view filename, const 
 {
     try
     {
+        // without the GUI, group_enabled is empty, which would enable no groups and write no channels
+        EXRSaveOptions defaults;
         if (!params)
-            params = &s_opts;
+        {
+            defaults = exr_default_save_options(img);
+            params   = &defaults;
+        }
         Timer timer;
         // OpenEXR expects the display window to be inclusive, while our images are exclusive
         auto displayWindow = Imath::Box2i(Imath::V2i(img.display_window.min.x, img.display_window.min.y),
@@ -565,6 +620,9 @@ void save_exr_image(const Image &img, ostream &os_, string_view filename, const 
                                               Imath::V2f(img.chromaticities->green.x, img.chromaticities->green.y),
                                               Imath::V2f(img.chromaticities->blue.x, img.chromaticities->blue.y),
                                               Imath::V2f(img.chromaticities->white.x, img.chromaticities->white.y)}});
+        // the luminance that (1, 1, 1) stands for, when the image records one
+        if (const auto nits = white_luminance(img.metadata.value("header", json::object())))
+            Imf::addWhiteLuminance(header, *nits);
         header.insert("channels", Imf::ChannelListAttribute());
         header.displayWindow() = displayWindow;
         header.dataWindow()    = dataWindow;
@@ -637,7 +695,7 @@ void save_exr_image(const Image &img, ostream &os_, string_view filename, const 
     }
 }
 
-EXRSaveOptions *exr_parameters_gui(const ImagePtr &img)
+EXRSaveOptions *exr_parameters_gui(const ImagePtr &img, SaveContext &ctx)
 {
     static ImGuiSelectionBasicStorage group_selection;
 
@@ -648,11 +706,8 @@ EXRSaveOptions *exr_parameters_gui(const ImagePtr &img)
         for (int i = 0; i < (int)img->groups.size(); ++i) group_selection.SetItemSelected(i, true);
     }
 
-    if (ImGui::PE::Begin("OpenEXR Save Options",
-                         ImGuiTableFlags_Resizable | ImGuiTableFlags_NoBordersInBodyUntilResize))
+    if (begin_options_table(ctx))
     {
-        ImGui::TableSetupColumn("one", ImGuiTableColumnFlags_None);
-        ImGui::TableSetupColumn("two", ImGuiTableColumnFlags_WidthStretch);
 
         // Channels (custom multi-select widget)
         ImGui::PE::Entry(
@@ -780,11 +835,27 @@ EXRSaveOptions *exr_parameters_gui(const ImagePtr &img)
             },
             "Enable to save as a tiled EXR file (recommended for large images).");
 
+        if (reset_entry())
+            s_opts = EXRSaveOptions{};
+
         ImGui::PE::End();
     }
 
-    if (ImGui::Button("Reset options to defaults"))
-        s_opts = EXRSaveOptions{};
+    bool alpha = false;
+    for (int g = 0; g < (int)img->groups.size(); ++g)
+        alpha |= s_opts.group_enabled[g] && group_has_alpha(img->groups[g].type);
+    caveat_entry(exr_caveat(alpha));
 
+    ctx.hdr = true; //< always floating point
+    ctx.records_primaries = true; //< in the chromaticities attribute
     return &s_opts;
+}
+
+// macOS 27's ImageIO measured by test_export_roundtrip.cpp
+Caveat exr_caveat(bool alpha)
+{
+    if (alpha)
+        return {Misreader_macOS, "macOS 27 apps read an EXR's premultiplied color as straight, which darkens its "
+                                 "translucent pixels."};
+    return {};
 }

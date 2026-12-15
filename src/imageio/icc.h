@@ -7,11 +7,18 @@
 
 #include "colorspace.h"
 #include "fwd.h"
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <sys/types.h>
+#include <utility>
+#include <vector>
 
-/*! Wrapper for an ICC profile providing utility routines used by HDRView.
+class CICPProfile;
+
+/** Wrapper for an ICC profile providing utility routines used by HDRView.
 
     ICCProfile is non-copyable, and internally holds an opaque LCMS profile pointer (when built with LCMS2) and exposes
     a small set of convenience methods for creating linear profiles, extracting chromaticities, building linearized
@@ -20,7 +27,7 @@
 class ICCProfile
 {
 public:
-    /*! Construct an ICCProfile from raw ICC profile data.
+    /** Construct an ICCProfile from raw ICC profile data.
 
         Parses and validates the provided ICC profile byte buffer and initializes
         the ICCProfile instance. The input data is copied into internal storage;
@@ -44,17 +51,12 @@ public:
     ICCProfile(const ICCProfile &)            = delete;
     ICCProfile &operator=(const ICCProfile &) = delete;
 
-    // movable (transfer ownership)
-    // ColorProfile(ColorProfile &&other) noexcept : m_profile(other.m_profile) { other.m_profile = nullptr; }
+    // move-assignable only: a profile is built in place, so nothing needs to move one into a new object
     ICCProfile &operator=(ICCProfile &&other) noexcept
     {
-        if (this != &other)
-        {
-            // swap pointers so the moved-from object will clean up the old resource in its dtor
-            void *tmp       = m_profile;
-            m_profile       = other.m_profile;
-            other.m_profile = tmp;
-        }
+        // swapped, so the moved-from object releases the old profile in its destructor
+        std::swap(m_profile, other.m_profile);
+        std::swap(m_cicp, other.m_cicp);
         return *this;
     }
 
@@ -63,10 +65,29 @@ public:
     /// Construct a linear Gray ICC profile with the specified white point (or D65 if none is provided).
     static ICCProfile linear_Gray(const float2 &whitepoint = white_point(WhitePoint_D65));
 
-    ///< Get the version of the linked LCMS2 library (or 0 if not built with LCMS2).
+    /// An RGB profile with the primaries and white \p chr and the transfer function \p tf.
+    /**
+        Linear, gamma, sRGB and BT.709 (as BT.1886's gamma 2.4) get exact parametric curves; the others a sampled
+        one, clipped to [0, 1] as every ICC curve is (DCI-P3's code values run past its white). PQ and HLG, whose
+        meaning an ICC curve cannot carry, are named instead by a cicp tag (ICC.1:2022, so an ICC v4.4 profile), over
+        a curve that clips them at SDR white for a reader that ignores the tag. Without LCMS2 the profile is invalid.
+        Its description names its primaries and transfer function.
+    */
+    static ICCProfile RGB(const Chromaticities &chr, const TransferFunction &tf);
+    /// A Gray profile with the white \p whitepoint and the transfer function \p tf, as RGB() builds them.
+    static ICCProfile Gray(const float2 &whitepoint, const TransferFunction &tf);
+    /// Whether RGB() and Gray() can describe the transfer function \p tf with an ICC curve alone, in this build.
+    static bool can_describe(const TransferFunction &tf);
+    /// Whether RGB() and Gray() can name \p tf in this build: exactly, or for PQ and HLG through a cicp tag.
+    static bool can_label(const TransferFunction &tf);
+
+    /// The profile as the bytes of an ICC file, or none for an invalid profile.
+    std::vector<uint8_t> bytes() const;
+
+    /// Get the version of the linked LCMS2 library (or 0 if not built with LCMS2).
     static int lcms_version();
 
-    /*!
+    /**
         \brief Create a linearized version of this ICC profile.
 
         This function creates a new ICC profile that has the same primaries and white point as this profile,
@@ -89,13 +110,17 @@ public:
     std::string description() const;
     bool        extract_chromaticities(Chromaticities *c) const;
 
-    std::vector<uint8_t> dump_to_memory() const;
+    /** The code points from this profile's `cicp` tag (ICC.1:2022), or an invalid profile if it has none.
+
+        Read straight out of the profile bytes, since LCMS only learned the tag in 2.14.
+    */
+    CICPProfile cicp() const;
 
     bool is_CMYK() const; ///< Check if this is a CMYK profile.
     bool is_RGB() const;  ///< Check if this is a RGB profile.
     bool is_Gray() const; ///< Check if this is a Grayscale profile.
 
-    /*!
+    /**
         \brief Linearize a (potentially interleaved) array of floating-point pixel values in-place using the transfer
                function of this ICC profile.
 
@@ -115,7 +140,8 @@ public:
             True if the pixel values were successfully linearized.
     */
     bool linearize_pixels(float *pixels, int3 size, bool keep_primaries = true,
-                          std::string *profile_description = nullptr, Chromaticities *c = nullptr) const;
+                          std::string *profile_description = nullptr, Chromaticities *c = nullptr,
+                          bool cmyk_is_inverted = true) const;
 
     /**
        \brief Transform an array of floating-point pixels between two ICC profiles in-place.
@@ -125,8 +151,8 @@ public:
        interleaved row-major with `size.z` channels per pixel.
 
        Supported conversions (when built with LCMS2) include RGB↔RGB, CMYK→RGBA, and Gray↔Gray.
-       For CMYK inputs this function internally converts values to the range expected by LCMS
-       (LCMS commonly expects CMYK in [0,100] for float formats).
+       For CMYK inputs this function internally converts values to the [0,100] range LCMS expects of a float
+       format, inverting them on the way when `cmyk_is_inverted` says the file stores ink that way.
 
        \param[in,out] pixels  Pointer to the pixel buffer. On success the buffer contains transformed
                               pixel values. For RGB/Gray values are typically in [0,1]. For CMYK
@@ -135,20 +161,29 @@ public:
                               `size.z` = number of channels (e.g., 3 for RGB, 4 for RGBA/CMYK).
        \param[in] profile_in  Source ICC profile (must be valid).
        \param[in] profile_out Destination ICC profile (must be valid).
+       \param[in] cmyk_is_inverted
+                              Whether a CMYK input stores its samples inverted, 0 meaning full ink, as Adobe's
+                              JPEGs do. JPEG 2000 stores ink directly and passes false.
        \returns               True if the transform was created and applied successfully; false otherwise.
 
        \note The function uses LCMS2 when `HDRVIEW_ENABLE_LCMS2` is enabled; without LCMS2 it just returns false.
              The function sets alpha to 1.0 for outputs produced by CMYK→RGBA conversions.
      */
-    static bool transform_pixels(float *pixels, int3 size, const ICCProfile &profile_in, const ICCProfile &profile_out);
+    static bool transform_pixels(float *pixels, int3 size, const ICCProfile &profile_in, const ICCProfile &profile_out,
+                                 bool cmyk_is_inverted = true);
 
 private:
     /// Internal constructor from raw profile pointer.
     ICCProfile(void *profile) : m_profile{profile} {}
+    /// Internal constructor from a raw profile pointer and the `cicp` code points it was tagged with.
+    ICCProfile(void *profile, const std::array<int, 4> &cicp) : m_profile{profile}, m_cicp{cicp} {}
     void *m_profile = nullptr;
+
+    /// Raw `cicp` code points, filled in at construction; all -1 when the profile carries no such tag.
+    std::array<int, 4> m_cicp{{-1, -1, -1, -1}};
 };
 
-/*! A class to manage color profiles defined via Coding-independent code points (CICP).
+/** A class to manage color profiles defined via Coding-independent code points (CICP).
 
     CICP consists of three integers which specify the color primaries, the transfer characteristics, matrix
     coefficients, and a flag to indicate full or narrow range.
@@ -171,14 +206,14 @@ public:
     {
     }
 
+    /** @name Convenience constructors for common color spaces */
     ///@{
-    /// Convenience constructors for common color spaces
     static CICPProfile BT709() { return CICPProfile{1, 1, 1, 1}; }
     static CICPProfile sRGB() { return CICPProfile{1, 13, 0, 1}; }
     static CICPProfile linear_sRGB() { return CICPProfile{1, 8, 0, 1}; }
     ///@}
 
-    /*! Construct a CICPProfile from explicit enums.
+    /** Construct a CICPProfile from explicit enums.
 
         If the provided enums/map cannot be converted to CICP codes an invalid CICPProfile is returned (i.e. `valid()`
         will be false).
@@ -186,11 +221,11 @@ public:
     static CICPProfile from_gamut_and_transfer(ColorGamut_ gamut, TransferFunction tf, int matrix_coeffs = 0,
                                                int range = 1);
 
+    /** @name casting to array */
     ///@{
-    /// casting to array
     operator std::array<int, 4> &() noexcept { return m_quad; }
     operator const std::array<int, 4> &() const noexcept { return m_quad; }
-    /// My comment
+    /// Named form of the conversions above, for where an implicit one would not apply.
     const std::array<int, 4> &to_array() const { return m_quad; }
     ///@}
 
@@ -255,8 +290,19 @@ public:
     const char *mc_short_name() const;
     const char *r_short_name() const { return fr() ? "FR" : "NR"; }
     std::string short_name() const;
+    /// One of the four codes, with ITU-T H.273's name for its field and what it means there.
+    struct Field
+    {
+        const char *name;    ///< e.g. "Transfer characteristics"
+        int         code;    ///< e.g. 18
+        std::string meaning; ///< e.g. "HLG"
+    };
+    /// The four codes, in H.273's order: primaries, transfer characteristics, matrix coefficients, range.
+    std::array<Field, 4> fields() const;
+    /// The codes short_name() wrote into \p name, as "CICP 9-18-0-1", or none when it holds none.
+    static std::optional<CICPProfile> from_name(std::string_view name);
 
-    /*! Linearize a pixel buffer in-place with this CICP profile.
+    /** Linearize a pixel buffer in-place with this CICP profile.
 
         If `keep_primaries` is false, the pixels will also be converted to Rec.709/sRGB primaries.
 
@@ -267,7 +313,7 @@ public:
                           std::string *profile_description = nullptr, Chromaticities *c = nullptr,
                           AdaptationMethod CAT_method = AdaptationMethod_Bradford) const;
 
-    /*! Transform pixel buffer in-place from one CICP profile to another.
+    /** Transform pixel buffer in-place from one CICP profile to another.
 
         This performs inverse transfer of `profile_in`, optional primary conversion, and forward transfer of
        `profile_out`.
@@ -282,6 +328,13 @@ public:
 private:
     std::array<int, 4> m_quad;
 };
+
+/** The code points from an ICC profile's `cicp` tag (ICC.1:2022), or an invalid profile if it has none.
+
+    Reads the profile bytes directly, needing neither LCMS (which only learned the tag in 2.14) nor a
+    constructed ICCProfile, so a caller can consult the range flag before deciding how to read the pixels.
+*/
+CICPProfile icc_cicp_tag(const uint8_t *icc_profile, size_t icc_profile_size);
 
 // version of linearize_pixels that uses chromaticities and transfer function (instead of ICC or CICP profiles)
 bool linearize_pixels(float *pixels, int3 size, const Chromaticities &gamut, const TransferFunction &tf,

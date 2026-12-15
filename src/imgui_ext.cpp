@@ -7,6 +7,7 @@
 #include "imgui_internal.h"
 #include "spdlog/pattern_formatter.h"
 #include <hello_imgui/dpi_aware.h>
+#include <implot.h>
 
 #include "app.h"
 
@@ -67,6 +68,8 @@ SpdLogWindow &GlobalSpdLogWindow()
     return s_log;
 }
 
+const char *LogLevelIcon(spdlog::level::level_enum level) { return s_level_icons[int(level)].c_str(); }
+
 SpdLogWindow::SpdLogWindow(int max_items) :
     m_filter_sink(make_shared<spdlog::sinks::dup_filter_sink_mt>(std::chrono::seconds(5))),
     m_ringbuffer_sink(make_shared<spdlog::sinks::ringbuffer_color_sink_mt>(max_items)),
@@ -85,6 +88,11 @@ void SpdLogWindow::set_pattern(const string &pattern)
 
 void SpdLogWindow::draw(ImFont *console_font, float size)
 {
+    // Being focused (as opposed to merely visible, e.g. an inactive docked tab) is what counts as
+    // the user having seen the log, so this is what clears the status-bar badge.
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
+        mark_log_seen();
+
     static const spdlog::string_view_t level_names[] = SPDLOG_LEVEL_NAMES;
 
     auto         current_level = m_ringbuffer_sink->level();
@@ -120,9 +128,7 @@ void SpdLogWindow::draw(ImFont *console_font, float size)
                         .c_str(),
                     current_level == i))
             {
-                m_filter_sink->set_level(spdlog::level::level_enum(i));
-                m_ringbuffer_sink->set_level(spdlog::level::level_enum(i));
-                spdlog::set_level(spdlog::level::level_enum(i));
+                SetLogVerbosity(spdlog::level::level_enum(i));
                 spdlog::info("Setting verbosity threshold to level {:d}.", i);
             }
             ImGui::PopStyleColor();
@@ -152,16 +158,24 @@ void SpdLogWindow::draw(ImFont *console_font, float size)
         auto default_font = ImGui::GetFont();
         ImGui::PushFont(console_font, size);
 
-        int  item_num = 0;
-        bool did_copy = false;
+        int  item_num           = 0;
+        bool did_copy           = false;
+        bool scrolled_to_target = false;
         m_ringbuffer_sink->iterate(
-            [this, &item_num, &did_copy,
+            [this, &item_num, &did_copy, &scrolled_to_target,
              default_font](const typename spdlog::sinks::ringbuffer_color_sink_mt::LogItem &msg) -> bool
             {
                 ++item_num;
+                bool is_scroll_target = m_scroll_to_seq && msg.seq == *m_scroll_to_seq;
                 if (!m_ringbuffer_sink->should_log(msg.level) ||
                     !m_filter.PassFilter(msg.message.c_str(), msg.message.c_str() + msg.message.size()))
+                {
+                    // the requested item exists but is filtered out of view; drop the request rather
+                    // than waiting forever for a match that will never render
+                    if (is_scroll_target)
+                        m_scroll_to_seq.reset();
                     return true;
+                }
 
                 bool invalid_color_range = msg.color_range_end <= msg.color_range_start ||
                                            std::min(msg.color_range_start, msg.color_range_end) >= msg.message.length();
@@ -220,6 +234,13 @@ void SpdLogWindow::draw(ImFont *console_font, float size)
                         ImGui::TextUnformatted(msg.message.c_str() + msg.color_range_end);
                 }
 
+                if (is_scroll_target)
+                {
+                    ImGui::SetScrollHereY(0.5f);
+                    m_scroll_to_seq.reset();
+                    scrolled_to_target = true;
+                }
+
                 return true;
             });
 
@@ -229,7 +250,10 @@ void SpdLogWindow::draw(ImFont *console_font, float size)
 
         // ImGui::PopStyleColor();
 
-        if (m_ringbuffer_sink->has_new_items() && m_auto_scroll)
+        // still consume has_new_items() every frame so it doesn't report a stale batch once autoscroll
+        // resumes; just don't act on it the same frame we scrolled to an explicit target above
+        bool has_new = m_ringbuffer_sink->has_new_items();
+        if (!scrolled_to_target && has_new && m_auto_scroll)
             ImGui::SetScrollHereY(1.f);
 
         ImGui::PopFont();
@@ -240,6 +264,22 @@ void SpdLogWindow::draw(ImFont *console_font, float size)
 
 void SpdLogWindow::clear() { m_ringbuffer_sink->clear_messages(); }
 
+void SpdLogWindow::set_level(spdlog::level::level_enum level)
+{
+    m_filter_sink->set_level(level);
+    m_ringbuffer_sink->set_level(level);
+}
+
+spdlog::level::level_enum LogVerbosity() { return GlobalSpdLogWindow().level(); }
+
+void SetLogVerbosity(spdlog::level::level_enum level)
+{
+    // the logger passes everything on, and each sink, the log window's among them, drops what is below its own level
+    for (auto &sink : spdlog::default_logger()->sinks())
+        sink->set_level(level);
+    GlobalSpdLogWindow().set_level(level);
+}
+
 void SpdLogWindow::set_level_color(spdlog::level::level_enum level, ImU32 color)
 {
     m_level_colors.at(static_cast<size_t>(level)) = color;
@@ -249,19 +289,69 @@ ImU32 SpdLogWindow::get_level_color(spdlog::level::level_enum level)
     return m_level_colors.at(static_cast<size_t>(level));
 }
 
-string TruncatedText(const string &filename, const string &icon)
+string TruncatedText(const string &text, const string &icon, bool keep_tail, const string &suffix)
 {
-    string ellipsis = "";
-    string text     = filename;
+    // Right-aligned text leaves its slack between itself and the icon; left-aligned text has none.
+    const string lead        = keep_tail ? "" : " ";
+    const float  avail_width = GetContentRegionAvail().x;
 
-    const float avail_width = GetContentRegionAvail().x;
-    while (CalcTextSize((icon + ellipsis + text).c_str()).x > avail_width && text.length() > 1)
+    // Common case: the whole thing already fits, nothing to truncate.
+    if (CalcTextSize((icon + lead + text + suffix).c_str()).x <= avail_width)
+        return lead + text + suffix;
+
+    // Same technique as ImGui's RenderTextEllipsis(): accumulate per-glyph advances in a single pass, walking
+    // in from whichever end is kept. Keeping the tail is the opposite of what that function does, and suits
+    // `file:part.layer.channel` paths, whose meaningful part is the end.
+    const string ellipsis = keep_tail ? " ..." : "...";
+    const float  budget   = avail_width - CalcTextSize((icon + lead + ellipsis + suffix).c_str()).x;
+
+    ImFont      *font  = GetFont();
+    ImFontBaked *baked = font->GetFontBaked(GetFontSize());
+
+    const char *begin = text.c_str();
+    const char *end   = begin + text.size();
+    float       width = 0.f;
+
+    if (!keep_tail)
     {
-        text     = text.substr(1);
-        ellipsis = " ...";
+        const char *cut = begin;
+        while (cut < end)
+        {
+            unsigned int codepoint = 0;
+            const char  *next      = cut + ImTextCharFromUtf8(&codepoint, cut, end);
+            float        advance   = baked->GetCharAdvance((ImWchar)codepoint);
+
+            // Always keep at least the first character, as below.
+            if (cut != begin && width + advance > budget)
+                break;
+
+            width += advance;
+            cut = next;
+        }
+        return lead + (cut == end ? text : string(begin, cut) + ellipsis) + suffix;
     }
 
-    return ellipsis + text;
+    const char *cut = end;
+    while (cut > begin)
+    {
+        // Step back to the start (lead byte) of the codepoint immediately before `cut`.
+        const char *prev = cut - 1;
+        while (prev > begin && (static_cast<unsigned char>(*prev) & 0xC0) == 0x80) --prev;
+
+        unsigned int codepoint = 0;
+        ImTextCharFromUtf8(&codepoint, prev, cut);
+        float advance = baked->GetCharAdvance((ImWchar)codepoint);
+
+        // Always keep at least the final character, even if it alone exceeds the budget, so the
+        // result is never a bare ellipsis.
+        if (cut != end && width + advance > budget)
+            break;
+
+        width += advance;
+        cut = prev;
+    }
+
+    return (cut == begin ? text : ellipsis + string(cut, end)) + suffix;
 };
 
 ImVec2 IconSize() { return CalcTextSize(ICON_MY_WIDEST); }
@@ -303,6 +393,140 @@ bool IconButton(const char *icon, bool *v, const ImVec2 &size)
     return ret;
 }
 
+bool FlatButton(const char *label, bool active, const ImVec2 &size)
+{
+    // clearing ImGuiCol_Button alone isn't enough: the theme sets a nonzero FrameBorderSize, which
+    // Button() draws unconditionally in ImGuiCol_Border regardless of the fill color
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.f);
+    ImGui::PushStyleColor(ImGuiCol_Button, active ? ImGui::GetColorU32(ImGuiCol_FrameBg) : IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetColorU32(ImGuiCol_ButtonHovered, active ? 0.75f : 0.5f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetColorU32(ImGuiCol_ButtonActive, 0.75f));
+    bool ret = ImGui::Button(label, size);
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar();
+    return ret;
+}
+
+bool ColorSwatch(const char *id, float4 &color, float size, const ColorSwatchOptions &options)
+{
+    bool changed = false;
+    ImGui::PushID(id);
+    if (ImGui::ColorButton("##swatch", options.shown ? *options.shown : ImVec4(color.x, color.y, color.z, color.w),
+                           ImGuiColorEditFlags_AlphaPreviewHalf |
+                               (options.tooltip ? ImGuiColorEditFlags_NoTooltip : ImGuiColorEditFlags_None),
+                           ImVec2(size, size)))
+        ImGui::OpenPopup("##picker");
+    if (options.tooltip)
+        ImGui::SetItemTooltip("%s", options.tooltip);
+    if (ImGui::BeginPopup("##picker"))
+    {
+        changed = ImGui::ColorPicker4("##picker4", &color.x, options.picker_flags);
+        if (options.popup_extra)
+            options.popup_extra();
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+    return changed;
+}
+
+bool StrokeFillSwatches(const char *id, float4 &stroke, float4 &fill)
+{
+    // Two thirds of a frame each, overlapping by half of that, so the pair is exactly one frame tall.
+    const float  h    = ImGui::GetFrameHeight();
+    const float  sw   = h * 2.f / 3.f;
+    const float  off  = sw * 0.5f;
+    const ImVec2 base = ImGui::GetCursorScreenPos();
+
+    ImGui::PushID(id);
+
+    // Behind, so it is submitted first and allows the fill to take the hover where the two meet.
+    ImGui::SetNextItemAllowOverlap();
+    ImGui::SetCursorScreenPos(ImVec2(base.x + off, base.y + off));
+    bool changed = ColorSwatch("stroke", stroke, sw);
+    ImGui::SetItemTooltip("Stroke: the outline of a shape, and the color of text.");
+
+    // Its middle punched out before the fill goes over it, so it reads as an outline, not a second fill.
+    const ImVec2 lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
+    const float  t = (hi.x - lo.x) * 0.3f;
+    ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(lo.x + t, lo.y + t), ImVec2(hi.x - t, hi.y - t),
+                                              ImGui::GetColorU32(ImGuiCol_WindowBg));
+
+    ImGui::SetCursorScreenPos(base);
+    changed |= ColorSwatch("fill", fill, sw);
+    ImGui::SetItemTooltip("Fill: the inside of a closed shape. Fully transparent leaves it unfilled.");
+
+    ImGui::PopID();
+
+    // Both were placed by hand, so the layout has to be told how much room they took between them.
+    ImGui::SetCursorScreenPos(base);
+    ImGui::Dummy(ImVec2(sw + off, sw + off));
+    return changed;
+}
+
+std::vector<std::pair<float2, float2>> DashedPolyline(const float2 *points, int count, bool closed, float dash,
+                                                      float2 clip_min, float2 clip_max)
+{
+    std::vector<std::pair<float2, float2>> dashes;
+    if (!(dash > 0.f) || count < 2)
+        return dashes;
+
+    const double period = 2.0 * dash;
+    double       offset = 0.0; // how far into the pattern the current edge starts
+    const int    edges  = closed ? count : count - 1;
+    for (int i = 0; i < edges; ++i)
+    {
+        const double2 a{points[i].x, points[i].y}, b{points[(i + 1) % count].x, points[(i + 1) % count].y};
+        const double2 d      = b - a;
+        const double  length = la::length(d);
+        if (!std::isfinite(length) || length <= 0.0)
+            continue;
+
+        // the part of the edge within the box, as fractions [t0, t1] of it, clipping to each axis's slab in turn
+        double t0 = 0.0, t1 = 1.0;
+        for (int k = 0; k < 2 && t0 < t1; ++k)
+        {
+            if (d[k] == 0.0)
+            {
+                if (a[k] < clip_min[k] || a[k] > clip_max[k])
+                    t1 = t0;
+                continue;
+            }
+            double ta = (clip_min[k] - a[k]) / d[k], tb = (clip_max[k] - a[k]) / d[k];
+            if (ta > tb)
+                std::swap(ta, tb);
+            t0 = std::max(t0, ta);
+            t1 = std::min(t1, tb);
+        }
+
+        if (t0 < t1)
+        {
+            // dashes start a whole number of periods after the pattern's start, here phase before s0
+            const double s0 = t0 * length, s1 = t1 * length;
+            const double phase = std::fmod(s0 + offset, period);
+            const int    n     = (int)std::ceil((s1 - s0 + phase) / period);
+            for (int j = 0; j < n; ++j)
+            {
+                const double start = s0 - phase + j * period;
+                const double from = std::max(s0, start), to = std::min(s1, start + dash);
+                if (from < to)
+                    dashes.push_back({float2(a + d * (from / length)), float2(a + d * (to / length))});
+            }
+        }
+        offset = std::fmod(offset + length, period);
+    }
+    return dashes;
+}
+
+void AddDashedPolyline(ImDrawList *draw_list, const float2 *points, int count, ImU32 color, bool closed,
+                       float thickness, float dash)
+{
+    // widened by the stroke, so a dash ending at the clip rectangle's edge is not cut short of it
+    const float2 pad{thickness};
+    for (auto &[from, to] : DashedPolyline(points, count, closed, dash, float2{draw_list->GetClipRectMin()} - pad,
+                                           float2{draw_list->GetClipRectMax()} + pad))
+        draw_list->AddLine(from, to, color, thickness);
+}
+
 void AddTextAligned(ImDrawList *draw_list, float2 pos, ImU32 color, const string &text, float2 align)
 {
     draw_list->AddText(pos - align * float2{ImGui::CalcTextSize(text.c_str())}, color, text.c_str());
@@ -340,31 +564,335 @@ void ScrollWhenDraggingOnVoid(const ImVec2 &delta, ImGuiMouseButton mouse_button
         ImGui::SetScrollY(window, window->Scroll.y + delta.y);
 }
 
-void PushRowColors(bool is_current, bool is_reference, bool reference_mod)
+void PushRowColors(bool is_current, bool is_reference, bool reference_mod, bool is_selected)
 {
     float4 active  = GetStyleColorVec4(ImGuiCol_HeaderActive);
     float4 header  = GetStyleColorVec4(ImGuiCol_Header);
     float4 hovered = GetStyleColorVec4(ImGuiCol_HeaderHovered);
 
-    // "complementary" color (for reference image/channel group) is shifted by 2/3 in hue
-    constexpr float3 hsv_adjust = float3{0.67f, 0.f, -0.2f};
-    float4           hovered_c{ColorConvertHSVtoRGB(ColorConvertRGBtoHSV(hovered.xyz()) + hsv_adjust), hovered.w};
-    float4           header_c{ColorConvertHSVtoRGB(ColorConvertRGBtoHSV(header.xyz()) + hsv_adjust), header.w};
-    float4           active_c{ColorConvertHSVtoRGB(ColorConvertRGBtoHSV(active.xyz()) + hsv_adjust), active.w};
+    // Called once per visible row per frame, so the derived colors below are cached and rederived only when
+    // the theme changes: comparing three colors is much cheaper than six HSV<->RGB conversions.
+    static float4 cached_hovered{-1.f}, cached_header{-1.f}, cached_active{-1.f};
+    static float4 hovered_c, header_c, active_c, hovered_avg, header_avg, active_avg, header_dim;
+    if (hovered != cached_hovered || header != cached_header || active != cached_active)
+    {
+        cached_hovered = hovered;
+        cached_header  = header;
+        cached_active  = active;
 
-    // the average between the two is used when a row is both current and reference
-    float4 hovered_avg = 0.5f * (hovered_c + hovered);
-    float4 header_avg  = 0.5f * (header_c + header);
-    float4 active_avg  = 0.5f * (active_c + active);
-    // constexpr float3 hsv_adjust2 = float3{0.33f, 0.f, -0.2f};
-    // float4           hovered_avg{ColorConvertHSVtoRGB(ColorConvertRGBtoHSV(hovered.xyz()) + hsv_adjust2), hovered.w};
-    // float4           header_avg{ColorConvertHSVtoRGB(ColorConvertRGBtoHSV(header.xyz()) + hsv_adjust2), header.w};
-    // float4           active_avg{ColorConvertHSVtoRGB(ColorConvertRGBtoHSV(active.xyz()) + hsv_adjust2), active.w};
+        // "complementary" color (for reference image/channel group) is shifted by 2/3 in hue
+        constexpr float3 hsv_adjust = float3{0.67f, 0.f, -0.2f};
+        hovered_c = float4{ColorConvertHSVtoRGB(ColorConvertRGBtoHSV(hovered.xyz()) + hsv_adjust), hovered.w};
+        header_c  = float4{ColorConvertHSVtoRGB(ColorConvertRGBtoHSV(header.xyz()) + hsv_adjust), header.w};
+        active_c  = float4{ColorConvertHSVtoRGB(ColorConvertRGBtoHSV(active.xyz()) + hsv_adjust), active.w};
+
+        // the average between the two is used when a row is both current and reference
+        hovered_avg = 0.5f * (hovered_c + hovered);
+        header_avg  = 0.5f * (header_c + header);
+        active_avg  = 0.5f * (active_c + active);
+
+        // A selected row that isn't the current one is the same color at three quarters strength, done with
+        // the alpha: against the light theme's background a darker blue would read as more emphasis, not
+        // less.
+        header_dim = float4{header.xyz(), 0.75f * header.w};
+    }
 
     ImGui::PushStyleColor(ImGuiCol_HeaderHovered, reference_mod ? (is_current ? hovered_avg : hovered_c)
                                                                 : (is_reference ? hovered_avg : hovered));
-    ImGui::PushStyleColor(ImGuiCol_Header, is_reference ? (is_current ? header_avg : header_c) : header);
+    ImGui::PushStyleColor(ImGuiCol_Header, is_reference ? (is_current ? header_avg : header_c)
+                                                        : (is_current || !is_selected ? header : header_dim));
     ImGui::PushStyleColor(ImGuiCol_HeaderActive, reference_mod ? (is_current ? active_avg : active_c) : active);
+}
+
+bool TreeRow(const void *id, ImGuiTreeNodeFlags flags, const char *label, const std::function<void()> &leading_column,
+             const std::function<void()> &before_node)
+{
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    if (leading_column)
+        leading_column();
+
+    ImGui::TableNextColumn();
+    before_node();
+    bool open = ImGui::TreeNodeEx(id, flags, "%s", label);
+    ImGui::PopStyleColor(3);
+    return open;
+}
+
+// Splits `total_width` (already reduced by inter-item spacing) into `num_components` columns the same way
+// Dear ImGui's ColorEdit4 does internally, remainder folded into the last column, so an independently
+// computed header row still lines up with the value boxes below it.
+static void split_channel_widths(float total_width, int num_components, float out_widths[4])
+{
+    float prev_split = 0.f;
+    for (int c = 0; c < num_components; ++c)
+    {
+        float next_split = IM_TRUNC(total_width * (c + 1) / num_components);
+        out_widths[c]    = ImMax(next_split - prev_split, 1.0f);
+        prev_split       = next_split;
+    }
+}
+
+// Same left-edge tint ColorEdit4 draws on its R/G/B/A component sliders (see GDefaultRgbaColorMarkers in
+// imgui_widgets.cpp). ImGuiSliderFlags_ColorMarkers is only wired up in Drag/SliderScalar, not
+// InputFloat/InputScalar, so this is drawn via the public RenderColorComponentMarker() those widgets call.
+static const ImU32 rgba_marker_colors[4] = {IM_COL32(240, 20, 20, 255), IM_COL32(20, 240, 20, 255),
+                                            IM_COL32(20, 20, 240, 255), IM_COL32(140, 140, 140, 255)};
+
+static const char *channel_display_mode_names[ChannelDisplayMode_COUNT] = {
+    "Raw values", "Exposure-adjusted", "Displayed (32-bit)", "Displayed (8-bit)", "Displayed (hex)"};
+
+void ChannelValuesRow(const char *id, const float *raw, const float *displayed, int num_components,
+                      ImGuiDataType data_type, const char *format, float exposure_gain, int *mode,
+                      ChannelDisplayModeMask enabled_modes, bool allow_copy, bool show_swatch,
+                      const ImVec4 &swatch_color, const std::string &label, float total_width, bool content_disabled,
+                      bool show_color_markers, const std::function<void()> &extra_popup_items)
+{
+    ImGui::PushID(id);
+
+    float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
+    float sz      = ImGui::GetFrameHeight();
+    float label_w = label.empty() ? 0.f : ImGui::CalcTextSize(label.c_str()).x;
+
+    // `total_width`, when given, is the footprint for the whole row (boxes + swatch + label) -- a PE table
+    // column's width, say, which the swatch must fit inside or be clipped by the cell's clip rect. The box
+    // area is what is left after reserving the swatch (always) and the label (if given). Without it, the
+    // boxes take their natural CalcItemWidth() and the row grows to fit the swatch and label beyond them.
+    float w_full, row_width;
+    if (total_width > 0.f)
+    {
+        row_width = total_width;
+        w_full    = ImMax(total_width - (spacing + sz) - (label.empty() ? 0.f : spacing + label_w), 1.f);
+    }
+    else
+    {
+        w_full    = ImGui::CalcItemWidth();
+        row_width = w_full + spacing + sz + (label.empty() ? 0.f : spacing + label_w);
+    }
+
+    float w_items = w_full - spacing * (num_components - 1);
+    float widths[4];
+    split_channel_widths(w_items, num_components, widths);
+
+    // 8-bit/hex are both simple derivations of `displayed` (already run through the app's tonemap/gamma/sRGB
+    // pipeline) -- computed once up front regardless of *mode so Copy-to-clipboard can use them too.
+    int ldr[4] = {0, 0, 0, 0};
+    if (displayed)
+        for (int c = 0; c < num_components; ++c)
+        {
+            // IM_ROUND casts to int internally, and neither it nor ImClamp survives a non-finite input: NaN
+            // slips through both of ImClamp's comparisons, and the cast is then undefined.
+            float v = displayed[c] * 255.f;
+            ldr[c]  = std::isfinite(v) ? (int)ImClamp(IM_ROUND(ImClamp(v, 0.f, 255.f)), 0.f, 255.f) : 0;
+        }
+
+    // The whole row is one click target opening the Copy/Display-as popup. Real ImGui widgets (InputFloat,
+    // ColorButton, ...) call ButtonBehavior() -> ItemHoverable(), which claims g.HoveredId regardless of
+    // BeginDisabled(), and SetNextItemAllowOverlap() here does not stop a later inert widget taking that
+    // claim back -- so the boxes, swatch and label below are drawn straight onto the draw list, with no
+    // ImGui item or ID of their own. The click target is outside BeginDisabled(content_disabled), so its
+    // popup stays usable when the sample itself is meaningless.
+    bool clicked = ImGui::InvisibleButton("##click", ImVec2{row_width, sz});
+    if (clicked)
+        ImGui::OpenPopup("##dropdown");
+    ImGui::SetItemTooltip(extra_popup_items ? "Click to change what is shown and how%s"
+                                            : "Click to change value format%s",
+                          allow_copy ? ", or copy to clipboard." : ".");
+
+    ImVec2            row_pos   = ImGui::GetItemRectMin();
+    ImDrawList       *draw_list = ImGui::GetWindowDrawList();
+    const ImGuiStyle &style     = ImGui::GetStyle();
+
+    ImGui::BeginDisabled(content_disabled);
+
+    // Read-only look: no fill or border, the optional color-component marker being the only framing left.
+    // Text is clipped to the box's bounds through ImGui's standard clipped-text renderer, so a long value
+    // can't spill into the next box. Only the numeric text renders in the mono font; the label, tooltip and
+    // popup stay in the ambient one.
+    auto draw_box = [&](ImVec2 p_min, float w, const char *text)
+    {
+        ImVec2 p_max{p_min.x + w, p_min.y + sz};
+        ImGui::PushFont(hdrview()->font("mono regular"), ImGui::GetStyle().FontSizeBase);
+        ImVec2 text_size = ImGui::CalcTextSize(text);
+        ImGui::RenderTextClipped(ImVec2{p_min.x + style.FramePadding.x, p_min.y + (sz - text_size.y) * 0.5f}, p_max,
+                                 text, nullptr, &text_size);
+        ImGui::PopFont();
+        return ImRect(p_min, p_max);
+    };
+
+    char  text_buf[64];
+    float x = row_pos.x;
+    if (*mode == ChannelDisplayMode_DisplayedHex)
+    {
+        uint32_t hex = 0;
+        for (int c = 0; c < 4; ++c) hex |= (uint32_t)(c < num_components ? ldr[c] : 0) << (8 * (3 - c));
+        ImFormatString(text_buf, IM_ARRAYSIZE(text_buf), "#%08X", hex);
+        draw_box(ImVec2{x, row_pos.y}, w_full, text_buf);
+        // The per-component loop below advances by (width + spacing) on every iteration, including the last,
+        // so match that here or the swatch and label sit a spacing further left in hex mode.
+        x += w_full + spacing;
+    }
+    else
+    {
+        for (int c = 0; c < num_components; ++c)
+        {
+            switch (*mode)
+            {
+            case ChannelDisplayMode_Raw:
+                if (data_type == ImGuiDataType_Float)
+                    ImFormatString(text_buf, IM_ARRAYSIZE(text_buf), format, raw[c]);
+                else
+                    ImFormatString(text_buf, IM_ARRAYSIZE(text_buf), format, (int)raw[c]);
+                break;
+            case ChannelDisplayMode_ExposureAdjusted:
+                ImFormatString(text_buf, IM_ARRAYSIZE(text_buf), "%g", raw[c] * exposure_gain);
+                break;
+            case ChannelDisplayMode_Displayed32:
+                ImFormatString(text_buf, IM_ARRAYSIZE(text_buf), "%g", displayed ? displayed[c] : 0.f);
+                break;
+            case ChannelDisplayMode_Displayed8:
+            default: ImFormatString(text_buf, IM_ARRAYSIZE(text_buf), "%d", ldr[c]); break;
+            }
+
+            ImRect box_rect = draw_box(ImVec2{x, row_pos.y}, widths[c], text_buf);
+            if (show_color_markers)
+                ImGui::RenderColorComponentMarker(box_rect, rgba_marker_colors[c % 4], style.FrameRounding);
+            x += widths[c] + spacing;
+        }
+    }
+
+    // Always reserve the swatch's footprint (real swatch, or an equally sized blank gap) so rows without one
+    // still line up with rows that have one.
+    if (show_swatch)
+    {
+        ImVec2 p_min{x, row_pos.y}, p_max{x + sz, row_pos.y + sz};
+        if (swatch_color.w < 1.0f)
+        {
+            // The swatch is a plain draw-list rect, not a ColorButton (see the click-target note above), so
+            // the half-solid/half-checkerboard split ImGui::ColorButton's AlphaPreviewHalf flag draws is
+            // replicated here, down to the rounding clamp and the inward bb shrink it applies for its
+            // border; anything approximated visibly fails to match a real ColorEdit.
+            float  grid_step = ImMin(sz, sz) / 2.99f;
+            float  rounding  = ImMin(style.FrameRounding, grid_step * 0.5f);
+            float  off       = -0.75f;
+            ImRect bb_inner{p_min, p_max};
+            bb_inner.Expand(off);
+            float  mid_x = IM_ROUND((bb_inner.Min.x + bb_inner.Max.x) * 0.5f);
+            ImVec4 opaque{swatch_color.x, swatch_color.y, swatch_color.z, 1.f};
+            ImGui::RenderColorRectWithAlphaCheckerboard(draw_list, ImVec2{bb_inner.Min.x + grid_step, bb_inner.Min.y},
+                                                        bb_inner.Max, ImGui::GetColorU32(swatch_color), grid_step,
+                                                        ImVec2{-grid_step + off, off}, rounding,
+                                                        ImDrawFlags_RoundCornersRight);
+            draw_list->AddRectFilled(bb_inner.Min, ImVec2{mid_x, bb_inner.Max.y}, ImGui::GetColorU32(opaque), rounding,
+                                     ImDrawFlags_RoundCornersLeft);
+        }
+        else
+            draw_list->AddRectFilled(p_min, p_max, ImGui::ColorConvertFloat4ToU32(swatch_color), style.FrameRounding);
+    }
+    x += sz;
+
+    if (!label.empty())
+    {
+        x += spacing;
+        ImVec2 text_size = ImGui::CalcTextSize(label.c_str());
+        draw_list->AddText(ImVec2{x, row_pos.y + (sz - text_size.y) * 0.5f}, ImGui::GetColorU32(ImGuiCol_Text),
+                           label.c_str());
+    }
+
+    ImGui::EndDisabled();
+
+    if (ImGui::BeginPopup("##dropdown"))
+    {
+        if (allow_copy && ImGui::Selectable("Copy to clipboard"))
+        {
+            string buf;
+            switch (*mode)
+            {
+            case ChannelDisplayMode_Raw:
+            case ChannelDisplayMode_ExposureAdjusted:
+            {
+                float gain = *mode == ChannelDisplayMode_ExposureAdjusted ? exposure_gain : 1.f;
+                if (num_components == 4)
+                    buf = fmt::format("({:g}, {:g}, {:g}, {:g})", raw[0] * gain, raw[1] * gain, raw[2] * gain,
+                                      raw[3] * gain);
+                else if (num_components == 3)
+                    buf = fmt::format("({:g}, {:g}, {:g})", raw[0] * gain, raw[1] * gain, raw[2] * gain);
+                else if (num_components == 2)
+                    buf = fmt::format("({:g}, {:g})", raw[0] * gain, raw[1] * gain);
+                else
+                    buf = fmt::format("{:g}", raw[0] * gain);
+                break;
+            }
+            case ChannelDisplayMode_Displayed32:
+                if (displayed)
+                {
+                    if (num_components == 4)
+                        buf = fmt::format("({:g}, {:g}, {:g}, {:g})", displayed[0], displayed[1], displayed[2],
+                                          displayed[3]);
+                    else if (num_components == 3)
+                        buf = fmt::format("({:g}, {:g}, {:g})", displayed[0], displayed[1], displayed[2]);
+                    else if (num_components == 2)
+                        buf = fmt::format("({:g}, {:g})", displayed[0], displayed[1]);
+                    else
+                        buf = fmt::format("{:g}", displayed[0]);
+                }
+                break;
+            case ChannelDisplayMode_Displayed8:
+                buf = fmt::format("({:d}, {:d}, {:d}, {:d})", ldr[0], ldr[1], ldr[2], ldr[3]);
+                break;
+            case ChannelDisplayMode_DisplayedHex:
+                buf = fmt::format("#{:02X}{:02X}{:02X}{:02X}", ldr[0], ldr[1], ldr[2], ldr[3]);
+                break;
+            }
+            ImGui::SetClipboardText(buf.c_str());
+        }
+        if (extra_popup_items)
+            extra_popup_items();
+        ImGui::SeparatorText("Display as:");
+        for (int m = 0; m < ChannelDisplayMode_COUNT; ++m)
+        {
+            ImGui::BeginDisabled((enabled_modes & (1u << m)) == 0);
+            if (ImGui::Selectable(channel_display_mode_names[m], *mode == m))
+                *mode = m;
+            ImGui::EndDisabled();
+        }
+        ImGui::EndPopup();
+    }
+
+    ImGui::PopID();
+}
+
+void ChannelValuesRowHeader(const std::string *names, int num_components, float total_width, bool reserve_swatch_gap)
+{
+    float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
+    float w_full  = total_width > 0.f ? total_width : ImGui::CalcItemWidth();
+    if (reserve_swatch_gap)
+        w_full = ImMax(w_full - (spacing + ImGui::GetFrameHeight()), 1.f);
+    float w_items = w_full - spacing * (num_components - 1);
+    float widths[4];
+    split_channel_widths(w_items, num_components, widths);
+
+    // Drawn straight onto the draw list, like ChannelValuesRow's boxes and swatch: ImGui's cursor and
+    // same-line bookkeeping across a loop of item calls drifts, leaving only the first label at row_y.
+    ImVec2      row_pos   = ImGui::GetCursorScreenPos();
+    ImDrawList *draw_list = ImGui::GetWindowDrawList();
+    float       line_h    = ImGui::GetTextLineHeight();
+    ImU32       text_col  = ImGui::GetColorU32(ImGuiCol_Text);
+
+    // Left-aligned, with the same FramePadding.x inset the value boxes use for their own text, so a column's
+    // header lines up with its value text and not just its box. AddText() picks up the pushed bold font like
+    // any ImGui-level text call, since PushFont() also updates the shared draw-list state.
+    ImGui::PushFont(hdrview()->font("sans bold"), 0.f);
+    float x = row_pos.x;
+    for (int c = 0; c < num_components; ++c)
+    {
+        draw_list->AddText(ImVec2{x + ImGui::GetStyle().FramePadding.x, row_pos.y}, text_col, names[c].c_str());
+        x += widths[c] + ImGui::GetStyle().ItemInnerSpacing.x;
+    }
+    ImGui::PopFont();
+
+    // Reserve the row's layout space so whatever's drawn next lands below it.
+    ImGui::Dummy(ImVec2{x - ImGui::GetStyle().ItemInnerSpacing.x - row_pos.x, line_h});
 }
 
 void UnderLine(ImColor c, float raise)
@@ -472,7 +1000,7 @@ void DrawLabeledRect(ImDrawList *draw_list, const Box2f &rect, ImU32 col, const 
     constexpr float2 fudge     = float2{thickness * 0.5f - 0.5f, -(thickness * 0.5f - 0.5f)};
     const float2     pad       = float2{0.25, 0.125} * ImGui::GetFontSize();
 
-    draw_list->AddRect(rect.min, rect.max, col, 0.f, ImDrawFlags_None, thickness);
+    draw_list->AddRect(rect.min, rect.max, col, 0.f, thickness, ImDrawFlags_None);
 
     if (!draw_label)
         return;
@@ -577,9 +1105,9 @@ void DrawCrosshairs(ImDrawList *draw_list, const float2 &pos, const string &subs
 //     return value_changed;
 // }
 
-void MenuItem(const Action &a, bool include_name)
+/// Shared by both MenuItem() overloads; `name` is what the item is labelled and tooltipped with.
+static void menu_item(const Action &a, const std::string &name, bool include_name)
 {
-    const auto &name = a.names[0];
     if (a.needs_menu)
     {
         if (ImGui::BeginMenuEx(name.c_str(), a.icon.c_str(), a.enabled()))
@@ -604,6 +1132,10 @@ void MenuItem(const Action &a, bool include_name)
                                .c_str());
     }
 }
+
+void MenuItem(const Action &a, bool include_name) { menu_item(a, a.names[0], include_name); }
+
+void MenuItem(const Action &a, const std::string &label) { menu_item(a, label, true); }
 
 void IconButton(const Action &a, bool include_name)
 {
@@ -648,6 +1180,257 @@ void Checkbox(const Action &a)
     }
 }
 
+// the last frame a BeginModalDialog() dialog showed; AnyModalDialogOpen() also accepts the frame before, since the
+// shortcuts ask before this frame's dialogs are drawn
+static int s_modal_dialog_frame = -2;
+
+namespace
+{
+
+/// A collapse arrow at \p pos, drawn as Dear ImGui draws an ordinary window's, pointing as \p folded says.
+bool FoldButton(ImGuiID id, const ImVec2 &pos, bool folded)
+{
+    ImGuiContext &g      = *GImGui;
+    ImGuiWindow  *window = g.CurrentWindow;
+    const ImRect  bb(pos, pos + ImVec2(g.FontSize, g.FontSize));
+    const bool    clipped = !ImGui::ItemAdd(bb, id);
+    bool          hovered, held;
+    const bool    pressed = ImGui::ButtonBehavior(bb, id, &hovered, &held);
+    if (clipped)
+        return pressed;
+    if (hovered || held)
+        window->DrawList->AddRectFilled(
+            bb.Min, bb.Max, ImGui::GetColorU32(held && hovered ? ImGuiCol_ButtonActive : ImGuiCol_ButtonHovered));
+    ImGui::RenderNavCursor(bb, id, ImGuiNavRenderCursorFlags_Compact);
+    ImGui::RenderArrow(window->DrawList, bb.Min, ImGui::GetColorU32(ImGuiCol_Text),
+                       folded ? ImGuiDir_Right : ImGuiDir_Down, 1.f);
+    return pressed;
+}
+
+} // namespace
+
+bool BeginModalDialog(const char *title, bool &open, DialogPosition position, ImGuiWindowFlags flags, bool *folded,
+                      bool closable)
+{
+    // HelloImGui renders a couple of frames to figure out sizes before the first real frame; guard against
+    // opening a dialog that starts out already-open (e.g. the About box on first launch) before then.
+    if (open && ImGui::GetFrameCount() > 2)
+    {
+        ImGui::OpenPopup(title);
+        open = false;
+        if (folded)
+            *folded = false; //< a dialog opens unfolded, however it was left
+    }
+
+    switch (position)
+    {
+    case DialogPosition::TopCenter:
+        ImGui::SetNextWindowPos(ImVec2(ImGui::GetMainViewport()->Size.x / 2, 5.f * HelloImGui::EmSize()),
+                                ImGuiCond_Appearing, ImVec2(0.5f, 0.0f));
+        break;
+    case DialogPosition::Center:
+        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        break;
+    case DialogPosition::None: break;
+    }
+
+    // Folded, the dialog keeps its width and shrinks to its title bar, as a collapsed window does, but for the sliver
+    // below it that Dear ImGui keeps for the rounded corners. The width is the one it had unfolded: a zero one would
+    // refit it to its contents each frame, which, no longer auto-resizing, size their sliders from the window's width
+    // rather than the font's. A collapsed window is exempt from the style's least height, which the dialog lowers to
+    // the title bar.
+    const bool fold = folded && *folded;
+    if (fold)
+    {
+        flags &= ~ImGuiWindowFlags_AlwaysAutoResize;
+        flags |= ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar;
+        const ImGuiWindow *window = ImGui::FindWindowByName(title);
+        ImGui::SetNextWindowSize(ImVec2(window ? window->Size.x : 0.f, ImGui::GetFrameHeight()));
+        ImGui::PushStyleVarY(ImGuiStyleVar_WindowMinSize, ImGui::GetFrameHeight());
+    }
+
+    // Dear ImGui draws the close button and closes the popup itself when it is pressed
+    bool       keep_open = true;
+    const bool shown     = ImGui::BeginPopupModal(title, closable ? &keep_open : nullptr, flags);
+    if (fold)
+        ImGui::PopStyleVar();
+    if (shown)
+    {
+        s_modal_dialog_frame = ImGui::GetFrameCount();
+        if (folded)
+        {
+            // where Dear ImGui puts an ordinary window's collapse arrow, in the title bar, outside the content's clip;
+            // on the right, it sits left of the close button
+            ImGuiWindow      *window = ImGui::GetCurrentWindow();
+            const ImRect      bar    = window->TitleBarRect();
+            const ImGuiStyle &style  = ImGui::GetStyle();
+            const float       button = ImGui::GetFontSize();
+            const float       right =
+                bar.Max.x - style.FramePadding.x - button - (closable ? button + style.ItemInnerSpacing.x : 0.f);
+            const ImVec2 pos =
+                ImVec2(style.WindowMenuButtonPosition == ImGuiDir_Left ? bar.Min.x + style.FramePadding.x : right,
+                       bar.Min.y + style.FramePadding.y);
+            ImGui::PushClipRect(bar.Min, bar.Max, false);
+            if (FoldButton(window->GetID("#FOLD"), pos, *folded))
+                *folded = !*folded;
+            ImGui::PopClipRect();
+        }
+    }
+    return shown;
+}
+
+bool AnyModalDialogOpen() { return ImGui::GetFrameCount() - s_modal_dialog_frame <= 1; }
+
+void RowSpan::take()
+{
+    const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
+
+    right = ImMax(right, mx.x);
+
+    const float y = 0.5f * (mn.y + mx.y);
+    if (count++ == 0)
+        first = y;
+    last = y;
+}
+
+bool RowBracketButton(const char *icon, const RowSpan &rows, bool bracketed, const char *tooltip)
+{
+    if (rows.count < 2)
+        return false;
+
+    const float gap   = ImGui::GetStyle().ItemInnerSpacing.x;
+    const float reach = 0.5f * HelloImGui::EmSize();
+    const float x0 = rows.right + gap, x1 = x0 + reach;
+
+    // Placed and then put back: the rows have already been laid out, and whatever follows them should not
+    // find the cursor somewhere off to the side.
+    const ImVec2 restore = ImGui::GetCursorScreenPos();
+    ImGui::SetCursorScreenPos(ImVec2(x1 + gap, 0.5f * (rows.first + rows.last) - 0.5f * ImGui::GetFrameHeight()));
+
+    const bool pressed = ImGui::Button(icon);
+    if (tooltip && tooltip[0])
+        Tooltip(tooltip);
+
+    ImGui::SetCursorScreenPos(restore);
+
+    // whole while the rows are joined, and broken in its middle third while they are not, as the chain is
+    auto       *dl  = ImGui::GetWindowDrawList();
+    const ImU32 col = ImGui::GetColorU32(ImGuiCol_Text);
+    dl->AddLine(ImVec2(x0, rows.first), ImVec2(x1, rows.first), col);
+    dl->AddLine(ImVec2(x1, rows.last), ImVec2(x0, rows.last), col);
+    if (bracketed)
+        dl->AddLine(ImVec2(x1, rows.first), ImVec2(x1, rows.last), col);
+    else
+    {
+        const float third = (rows.last - rows.first) / 3.f;
+        dl->AddLine(ImVec2(x1, rows.first), ImVec2(x1, rows.first + third), col);
+        dl->AddLine(ImVec2(x1, rows.last - third), ImVec2(x1, rows.last), col);
+    }
+
+    return pressed;
+}
+
+FillsWidth::FillsWidth()
+{
+    const ImGuiWindow *window = ImGui::GetCurrentWindow();
+    m_max_x                   = window->DC.CursorMaxPos.x;
+    m_ideal_x                 = window->DC.IdealMaxPos.x;
+}
+
+FillsWidth::~FillsWidth()
+{
+    // the extents an auto-resizing window is sized from, as they were before the scope; only across, so the items
+    // still give it their height
+    ImGuiWindow *window       = ImGui::GetCurrentWindow();
+    window->DC.CursorMaxPos.x = m_max_x;
+    window->DC.IdealMaxPos.x  = m_ideal_x;
+}
+
+void TextWrappedToWidth(const char *text)
+{
+    FillsWidth fill;
+    ImGui::TextWrapped("%s", text);
+}
+
+RightAligned::RightAligned(float width)
+{
+    const ImGuiWindow *window = ImGui::GetCurrentWindow();
+    m_max_x                   = window->DC.CursorMaxPos.x;
+    m_ideal_x                 = window->DC.IdealMaxPos.x;
+    m_natural_right           = window->DC.CursorPos.x + width;
+    if (const float indent = ImGui::GetContentRegionAvail().x - width; indent > 0.f)
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + indent);
+}
+
+RightAligned::~RightAligned()
+{
+    ImGuiWindow *window       = ImGui::GetCurrentWindow();
+    window->DC.CursorMaxPos.x = ImMax(m_max_x, m_natural_right);
+    window->DC.IdealMaxPos.x  = ImMax(m_ideal_x, m_natural_right);
+}
+
+DialogResult DialogButtons(const char *confirm_label, const char *cancel_label, bool use_shortcuts,
+                           bool confirm_enabled)
+{
+    DialogResult result = DialogResult::None;
+
+    // Enter confirms and Escape cancels whatever else is going on, so a dialog reached from the command
+    // palette can be finished without the mouse. Neither is conditioned on keyboard navigation being idle,
+    // which arriving from the palette leaves active. Two things do yield: an item being edited keeps Enter,
+    // so it commits the field and the next press applies the dialog, and so does a button reached by
+    // keyboard navigation, so activating Cancel that way does not also confirm.
+    const bool editing = ImGui::IsAnyItemActive();
+
+    // Omitting the size lets Dear ImGui auto-fit each button to its own label (text size + FramePadding*2),
+    // so a long label like "Reset options to defaults" is never clipped, and the pair is right-aligned by
+    // measuring the two rather than by a fixed offset.
+    const ImGuiStyle &style = ImGui::GetStyle();
+    const float       width = ImGui::CalcTextSize(cancel_label).x + ImGui::CalcTextSize(confirm_label).x +
+                        4.f * style.FramePadding.x + style.ItemSpacing.x;
+
+    // at the trailing edge of the content, which under an auto-resizing dialog is as wide as its widest row, so the
+    // buttons end where the controls above them do, without being what holds the dialog that wide
+    RightAligned right(width);
+
+    const bool cancel_pressed = ImGui::Button(cancel_label);
+    if (cancel_pressed ||
+        (use_shortcuts && (ImGui::Shortcut(ImGuiKey_Escape) || ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Period))))
+        result = DialogResult::Cancel;
+
+    ImGui::SameLine();
+
+    ImGui::BeginDisabled(!confirm_enabled);
+    const bool confirm_pressed = ImGui::Button(confirm_label);
+    if (confirm_pressed || (confirm_enabled && use_shortcuts && !editing && !cancel_pressed &&
+                            (ImGui::Shortcut(ImGuiKey_Enter) || ImGui::Shortcut(ImGuiKey_KeypadEnter) ||
+                             ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Enter))))
+        result = DialogResult::Confirm;
+    ImGui::EndDisabled();
+
+    return result;
+}
+
+DialogResult ConfirmDialog(const char *title, bool &open, const char *message, const char *confirm_label,
+                           DialogPosition position)
+{
+    DialogResult result = DialogResult::None;
+    if (BeginModalDialog(title, open, position))
+    {
+        // wrapped at a preferred width, which a short message falls short of and the window then shrinks to
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + HelloImGui::EmSize(30.f));
+        ImGui::TextUnformatted(message);
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+
+        result = DialogButtons(confirm_label);
+        if (result != DialogResult::None)
+            ImGui::CloseCurrentPopup();
+
+        ImGui::EndPopup();
+    }
+    return result;
+}
+
 void Tooltip(const char *description, bool questionMark /*= false*/, float wrap /*=-1.f*/)
 {
     if (questionMark)
@@ -662,6 +1445,20 @@ void Tooltip(const char *description, bool questionMark /*= false*/, float wrap 
         ImGui::PushTextWrapPos(wrap < 0.f ? HelloImGui::EmSize(35.f) : wrap);
         ImGui::TextUnformatted(description);
         ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+}
+
+void Tooltip(const char *description, const std::function<void()> &more)
+{
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayNormal))
+    {
+        ImGui::BeginTooltip();
+        ImGui::PushTextWrapPos(HelloImGui::EmSize(35.f));
+        ImGui::TextUnformatted(description);
+        ImGui::PopTextWrapPos();
+        if (more)
+            more();
         ImGui::EndTooltip();
     }
 }
@@ -723,16 +1520,46 @@ void TextAligned2(float align_x, float size_x, const char *fmt, ...)
     va_end(args);
 }
 
+float PE::ColumnWidth(int column_n)
+{
+    const ImGuiTable *table = ImGui::GetCurrentTable();
+    return table && column_n < table->ColumnsCount ? table->Columns[column_n].WidthGiven : 0.f;
+}
+
+static ImVector<ImFont *> g_pe_label_fonts;
+
+void PE::PushLabelFont(ImFont *font) { g_pe_label_fonts.push_back(font); }
+void PE::PopLabelFont()
+{
+    IM_ASSERT(!g_pe_label_fonts.empty() && "PE::PopLabelFont() without a matching PE::PushLabelFont()");
+    g_pe_label_fonts.pop_back();
+}
+
+// Pushes the current label font, if any; returns whether a matching ImGui::PopFont() is needed.
+static bool PushPELabelFont()
+{
+    ImFont *font = g_pe_label_fonts.empty() ? nullptr : g_pe_label_fonts.back();
+    if (font)
+        ImGui::PushFont(font, 0.f);
+    return font != nullptr;
+}
+
 // Generic entry, the lambda function should return true if the widget changed
-bool PE::Entry(const std::string &property_name, const std::function<bool()> &content_fct, const std::string &tooltip)
+bool PE::Entry(const std::string &property_name, const std::function<bool()> &content_fct, const std::string &tooltip,
+               const std::function<void()> &tooltip_more)
 {
     ImGui::PushID(property_name.c_str());
     ImGui::TableNextRow();
     ImGui::TableNextColumn();
     ImGui::AlignTextToFramePadding();
+    bool pop_font = PushPELabelFont();
     ImGui::TextAligned2(0.f, -FLT_MIN, "%s", property_name.c_str());
     // ImGui::TextUnformatted(property_name.c_str());
-    if (!tooltip.empty())
+    if (pop_font)
+        ImGui::PopFont();
+    if (tooltip_more)
+        Tooltip(tooltip.c_str(), tooltip_more);
+    else if (!tooltip.empty())
         Tooltip(tooltip.c_str());
     ImGui::TableNextColumn();
     ImGui::SetNextItemWidth(-FLT_MIN);
@@ -750,7 +1577,10 @@ bool PE::TreeNode(const char *name, ImGuiTreeNodeFlags flags)
     auto ret = ImGui::TreeNodeEx("##tree node arrow",
                                  ImGuiTreeNodeFlags_SpanFullWidth | flags); // | ImGuiTreeNodeFlags_SpanAllColumns);
     ImGui::SameLine(0.f, 0.f);
+    bool pop_font = PushPELabelFont();
     ImGui::TextAligned2(0.f, -FLT_MIN, "%s", name);
+    if (pop_font)
+        ImGui::PopFont();
 
     if (!ret)
         ImGui::PopID();
@@ -780,7 +1610,7 @@ void PE::Hyperlink(const char *name, const char *desc, const char *url /*= nullp
 }
 
 void PE::WrappedText(const string &property_name, const string &value, const string &tooltip, ImFont *font,
-                     float wrap_em)
+                     float wrap_em, const std::function<void()> &tooltip_more)
 {
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, 0.f));
     PE::Entry(
@@ -812,8 +1642,153 @@ void PE::WrappedText(const string &property_name, const string &value, const str
 
             return false; // no change
         },
-        tooltip);
+        tooltip, tooltip_more);
     ImGui::PopStyleVar();
+}
+
+} // namespace ImGui
+
+namespace ImGui
+{
+
+namespace
+{
+/// The plot's width this frame, and what its height needs on top of that for the area to come out square.
+/**
+    The correction is a property of the style rather than of any one plot, so both dialogs share it; it is
+    measured once and then holds. Between BeginToneCurvePlot() and EndToneCurvePlot() only one plot is open,
+    the same as ImPlot itself.
+*/
+float s_tone_width = 0.f;
+float s_tone_extra = 0.f;
+
+/// Whether \p p is inside the open plot's area.
+bool in_tone_plot(ImVec2 p)
+{
+    const ImVec2 pos = ImPlot::GetPlotPos(), size = ImPlot::GetPlotSize();
+    return p.x >= pos.x && p.x <= pos.x + size.x && p.y >= pos.y && p.y <= pos.y + size.y;
+}
+
+/// \p screen in the plot's own coordinates, clamped to the square the axes are locked to.
+float2 tone_plot_pos(ImVec2 screen)
+{
+    const ImPlotPoint p = ImPlot::PixelsToPlot(screen);
+    return float2{std::clamp(float(p.x), ToneCurveMin, ToneCurveMax),
+                  std::clamp(float(p.y), ToneCurveMin, ToneCurveMax)};
+}
+} // namespace
+
+bool BeginToneCurvePlot(const char *id, bool draggable)
+{
+    // as wide as the sliders beneath it, and as tall as it needs to be for the plot area to be square
+    s_tone_width = ImGui::CalcItemWidth();
+
+    // NoInputs because the curve is dragged through ToneCurveDrag(), which reads the mouse itself. Without
+    // it ImPlot reads the same drag as an attempt to pan, finds both axes locked, and shows the cursor that
+    // says the drag is not allowed.
+    if (!ImPlot::BeginPlot(id, ImVec2(s_tone_width, s_tone_width + s_tone_extra),
+                           ImPlotFlags_NoTitle | ImPlotFlags_NoLegend | ImPlotFlags_NoMenus | ImPlotFlags_NoBoxSelect |
+                               ImPlotFlags_NoInputs))
+        return false;
+
+    const ImPlotAxisFlags axes = ImPlotAxisFlags_NoLabel | ImPlotAxisFlags_NoMenus | ImPlotAxisFlags_Lock;
+    ImPlot::SetupAxes(nullptr, nullptr, axes, axes);
+
+    // the same ticks both ways, since both axes carry a level
+    ImPlot::SetupAxisTicks(ImAxis_X1, 0.0, 1.0, 5);
+    ImPlot::SetupAxisTicks(ImAxis_Y1, 0.0, 1.0, 5);
+
+    // fixed, so a steep curve is seen leaving the top and bottom instead of the frame following it
+    ImPlot::SetupAxesLimits(ToneCurveMin, ToneCurveMax, ToneCurveMin, ToneCurveMax, ImPlotCond_Always);
+
+    // Behind the curves: the [0,1] square black and white bound, shaded and edged, and the dashed diagonal where a
+    // curve would leave every level as it is. Drawn in the text's color, faint, so they read in any theme.
+    ImPlot::SetupFinish();
+    {
+        ImDrawList  *dl = ImPlot::GetPlotDrawList();
+        const ImVec2 lo = ImPlot::PlotToPixels(0.0, 0.0), hi = ImPlot::PlotToPixels(1.0, 1.0);
+        const ImVec2 from = ImPlot::PlotToPixels(ToneCurveMin, ToneCurveMin);
+        const ImVec2 to   = ImPlot::PlotToPixels(ToneCurveMax, ToneCurveMax);
+        ImPlot::PushPlotClipRect();
+        dl->AddRectFilled(ImVec2(lo.x, hi.y), ImVec2(hi.x, lo.y), ImGui::GetColorU32(ImGuiCol_Text, 0.06f));
+        dl->AddRect(ImVec2(lo.x, hi.y), ImVec2(hi.x, lo.y), ImGui::GetColorU32(ImGuiCol_Text, 0.25f));
+        const float2 diagonal[] = {from, to};
+        AddDashedPolyline(dl, diagonal, 2, ImGui::GetColorU32(ImGuiCol_Text, 0.3f), false, 1.f,
+                          HelloImGui::EmSize(0.3f));
+        ImPlot::PopPlotClipRect();
+    }
+
+    // say the curve can be taken hold of, and keep saying it while it is being held and the cursor has
+    // wandered off the plot
+    if (draggable && (ImGui::IsWindowHovered() ? in_tone_plot(ImGui::GetIO().MousePos)
+                                               : ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
+                                                     in_tone_plot(ImGui::GetIO().MouseClickedPos[0])))
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
+    return true;
+}
+
+void ToneCurve(const char *name, const float *ys, ImVec4 color, float weight)
+{
+    float xs[ToneCurveSamples];
+    for (int i = 0; i < ToneCurveSamples; ++i) xs[i] = ToneCurveX(i);
+
+    ImPlotSpec spec;
+    spec.LineWeight = weight;
+    spec.LineColor  = color;
+    ImPlot::PlotLine(name, xs, ys, ToneCurveSamples, spec);
+}
+
+void ToneCurveMarkerX(const char *name, float value, ImVec4 color)
+{
+    const float xs[2] = {value, value};
+    const float ys[2] = {ToneCurveMin, ToneCurveMax};
+
+    ImPlotSpec spec;
+    spec.LineWeight = 1.f;
+    spec.LineColor  = color;
+    ImPlot::PlotLine(name, xs, ys, 2, spec);
+}
+
+void ToneCurveHandle(float2 at, ImVec4 color)
+{
+    const float xs[1] = {at.x};
+    const float ys[1] = {at.y};
+
+    ImPlotSpec spec;
+    spec.Marker          = ImPlotMarker_Circle;
+    spec.MarkerSize      = 4.f;
+    spec.MarkerFillColor = color;
+    spec.MarkerLineColor = color;
+    ImPlot::PlotScatter("handle", xs, ys, 1, spec);
+}
+
+bool ToneCurveDrag(float2 &position, float2 *pressed_at)
+{
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left))
+        return false;
+
+    // ImGui already records where each button went down, so whether this drag belongs to the plot is a
+    // question about that point rather than something to remember from frame to frame
+    const ImVec2 began = ImGui::GetIO().MouseClickedPos[ImGuiMouseButton_Left];
+    if (!in_tone_plot(began))
+        return false;
+
+    position = tone_plot_pos(ImGui::GetIO().MousePos);
+    if (pressed_at)
+        *pressed_at = tone_plot_pos(began);
+    return true;
+}
+
+void EndToneCurvePlot()
+{
+    // Squaring the plot area usually means taking height away, since the tick labels are wider at the left
+    // than they are tall at the bottom, so this has to be free to go negative.
+    const ImVec2 area = ImPlot::GetPlotSize();
+    if (area.x > 0.f && area.y > 0.f)
+        s_tone_extra = std::clamp(s_tone_extra + (area.x - area.y), -0.5f * s_tone_width, s_tone_width);
+
+    ImPlot::EndPlot();
 }
 
 } // namespace ImGui

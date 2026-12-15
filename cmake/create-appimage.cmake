@@ -12,27 +12,32 @@ cmake_print_variables(CMAKE_SYSTEM_PROCESSOR)
 set(CREATE_APPIMAGE_SCRIPT_DIR "${CMAKE_CURRENT_LIST_DIR}")
 get_filename_component(PROJECT_ROOT "${CREATE_APPIMAGE_SCRIPT_DIR}/.." ABSOLUTE)
 
-find_program(LINUXDEPLOY_EXECUTABLE
-    NAMES linuxdeploy linuxdeploy-${CMAKE_SYSTEM_PROCESSOR}.AppImage
-    PATHS ${CPACK_PACKAGE_DIRECTORY}/dependencies/)
-
-if (NOT LINUXDEPLOY_EXECUTABLE)
-    message(WARNING "Couldn't find linuxdeploy. Downloading pre-built binary instead.")
-    set(LINUXDEPLOY_EXECUTABLE ${CPACK_PACKAGE_DIRECTORY}/dependencies/linuxdeploy-${CMAKE_SYSTEM_PROCESSOR}.AppImage)
-    file(DOWNLOAD 
-        https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-${CMAKE_SYSTEM_PROCESSOR}.AppImage
-        ${LINUXDEPLOY_EXECUTABLE}
-        INACTIVITY_TIMEOUT 10
-        LOG ${CPACK_PACKAGE_DIRECTORY}/linuxdeploy/download.log
-        STATUS LINUXDEPLOY_DOWNLOAD)
-    execute_process(COMMAND chmod +x ${LINUXDEPLOY_EXECUTABLE} COMMAND_ECHO STDOUT)
+# Fetched afresh on every run, never taken from the PATH: linuxdeploy publishes only a rolling "continuous"
+# build, and an old one's patchelf breaks the RELR relocations current distributions build their libraries
+# with, so the AppImage crashes on launch. The previous download is kept only to package offline.
+set(LINUXDEPLOY_EXECUTABLE ${CPACK_PACKAGE_DIRECTORY}/dependencies/linuxdeploy-${CMAKE_SYSTEM_PROCESSOR}.AppImage)
+file(DOWNLOAD
+    https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-${CMAKE_SYSTEM_PROCESSOR}.AppImage
+    ${LINUXDEPLOY_EXECUTABLE}.part
+    INACTIVITY_TIMEOUT 10
+    STATUS LINUXDEPLOY_DOWNLOAD)
+list(GET LINUXDEPLOY_DOWNLOAD 0 LINUXDEPLOY_DOWNLOAD_CODE)
+if(LINUXDEPLOY_DOWNLOAD_CODE EQUAL 0)
+    file(RENAME ${LINUXDEPLOY_EXECUTABLE}.part ${LINUXDEPLOY_EXECUTABLE})
+    execute_process(COMMAND chmod +x ${LINUXDEPLOY_EXECUTABLE})
+else()
+    file(REMOVE ${LINUXDEPLOY_EXECUTABLE}.part)
+    if(NOT EXISTS ${LINUXDEPLOY_EXECUTABLE})
+        message(FATAL_ERROR "Could not download linuxdeploy: ${LINUXDEPLOY_DOWNLOAD}")
+    endif()
+    message(WARNING "Could not download linuxdeploy (${LINUXDEPLOY_DOWNLOAD}); using the copy downloaded earlier")
 endif()
 
 # Ensure desktop file is present in the AppDir (some CPack configs may not stage it)
 set(APPDIR "${CPACK_TEMPORARY_DIRECTORY}")
 
 # Copy desktop file from project assets into AppDir
-set(DESKTOP_SRC "${PROJECT_ROOT}/assets/app_settings/linux/HDRView.desktop")
+set(DESKTOP_SRC "${PROJECT_ROOT}/assets/app_settings/linux/io.github.wkjarosz.hdrview.desktop")
 if(EXISTS "${DESKTOP_SRC}")
   file(MAKE_DIRECTORY "${APPDIR}/usr/share/applications")
   file(COPY "${DESKTOP_SRC}" DESTINATION "${APPDIR}/usr/share/applications")
@@ -95,10 +100,16 @@ endif()
 
 ## No need to manually copy the executable; it is staged by CPack via install(TARGETS ...)
 
+# Lets AppImageUpdate fetch the newest release's AppImage for this architecture, by way of the .zsync file
+# linuxdeploy writes next to it; "latest" skips pre-releases. The architecture is the file name's last field.
+string(REGEX MATCH "[^-]+$" APPIMAGE_ARCH "${CPACK_PACKAGE_FILE_NAME}")
+set(UPDATE_INFORMATION "gh-releases-zsync|wkjarosz|hdrview|latest|HDRView-*-${APPIMAGE_ARCH}.appimage.zsync")
+
 execute_process(
     COMMAND
         ${CMAKE_COMMAND} -E env
         OUTPUT=${CPACK_PACKAGE_FILE_NAME}.appimage
+        "LDAI_UPDATE_INFORMATION=${UPDATE_INFORMATION}"
         VERSION=${CPACK_PACKAGE_VERSION}
         NO_STRIP=1
         ${LINUXDEPLOY_EXECUTABLE}
@@ -106,4 +117,9 @@ execute_process(
         --output=appimage
     WORKING_DIRECTORY ${CPACK_PACKAGE_DIRECTORY}
     COMMAND_ECHO STDOUT
+    RESULT_VARIABLE LINUXDEPLOY_RESULT
 )
+# CPack reports success whatever this script's commands return, so a failed packaging must stop it here.
+if(NOT LINUXDEPLOY_RESULT EQUAL 0)
+    message(FATAL_ERROR "linuxdeploy failed (${LINUXDEPLOY_RESULT}); no AppImage was produced")
+endif()
